@@ -215,6 +215,16 @@ ip addr show wlan0
 The network is remembered. From then on you can use `ssh root@<address>` over Wi-Fi. Alpine packages
 are installed with `apk add`.
 
+To pair a Bluetooth device, put it in pairing mode and run `bluetoothctl`:
+
+```
+scan on
+scan off                   # when the device appears
+pair <address>
+trust <address>            # so that it can reconnect by itself
+connect <address>
+```
+
 Useful to know:
 
 - `echo 60 > /sys/class/backlight/backlight/brightness` sets the brightness (0–255).

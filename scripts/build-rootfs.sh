@@ -16,7 +16,7 @@ KEY=${SSH_KEY:-$PRIVATE/authorized_keys}; TIMEZONE=${TIMEZONE:-UTC}
 [ -x "$APK" ] || die "run scripts/fetch-sources.sh first"
 [ -s "$PRIVATE/firmware/WIFI_RAM_CODE_6755" ] || die "run scripts/extract-firmware.sh first"
 umask 022; mkdir -p "$OUT"; R=$(mktemp -d "$WORK/rootfs-XXXXXX"); chmod 755 "$R"; trap 'rm -rf "$R"' EXIT
-PKG="alpine-base openrc busybox-openrc eudev udev-init-scripts-openrc dbus iwd iwd-openrc openresolv wireless-regdb
+PKG="alpine-base openrc busybox-openrc eudev udev-init-scripts-openrc dbus iwd iwd-openrc bluez bluez-openrc openresolv wireless-regdb
  openssh-server openssh-server-common-openrc tzdata ca-certificates e2fsprogs f2fs-tools i2c-tools evtest alsa-utils"
 "$APK" --root "$R" --initdb --arch armv7 --keys-dir "$ROOT/keys/alpine" \
 	-X "$ALPINE_MIRROR/$ALPINE/main" -X "$ALPINE_MIRROR/$ALPINE/community" --update-cache add $PKG ${EXTRA_PACKAGES:-}
@@ -37,7 +37,7 @@ env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root /usr/sbin/chroot "$R" /bin/
 sed -i 's/^root:[^:]*:/root:*:/' /etc/shadow
 for s in devfs dmesg udev udev-trigger; do rc-update -q add $s sysinit; done
 for s in hostname bootmisc sysctl networking loopback syslog; do [ -e /etc/init.d/$s ] && rc-update -q add $s boot; done
-for s in dbus iwd sshd ntpd usb-charge-limit; do rc-update -q add $s default; done
+for s in dbus iwd bluetooth sshd ntpd usb-charge-limit; do rc-update -q add $s default; done
 for s in mount-ro killprocs savecache; do rc-update -q add $s shutdown; done
 C
 tar -C "$R" --numeric-owner -czf "$OUT/rootfs.tar.gz" .

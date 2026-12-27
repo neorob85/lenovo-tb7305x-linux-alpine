@@ -6,7 +6,7 @@ kernel and a small [Alpine Linux](https://alpinelinux.org) system.
 **→ [Step-by-step guide: build and install](docs/INSTALL.md)**
 
 This repository has the kernel patches, the kernel configuration and the scripts that build
-everything from source. The result is a minimal text system: Wi-Fi, SSH and a console on the screen.
+everything from source. The result is a minimal text system: Wi-Fi, Bluetooth, SSH and a console on the screen.
 There is no desktop.
 
 > ⚠️ **At your own risk.** Installing erases Android's user data, and a mistake can make the tablet
@@ -26,7 +26,8 @@ There is no desktop.
 | Charging from a PC, battery level | ✅ limited to 4.20 V |
 | Clock | ✅ |
 | Sound | ⚠️ the output opens, never listened to |
-| Bluetooth, wall charger, power off | ❓ there is a driver, not tested |
+| Bluetooth | ✅ scan, pairing and data transfer tested with a PC. Keyboards, mice and remotes: enabled, not tested. Audio: not set up |
+| Wall charger, power off | ❓ there is a driver, not tested |
 | GPU, video decoder | ❌ software rendering only |
 | CPU frequency and temperature | ❌ fixed at about 950 MHz |
 | Suspend | ❌ disabled |
