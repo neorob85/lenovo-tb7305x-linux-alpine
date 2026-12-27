@@ -1,0 +1,171 @@
+thermal: mediatek: auxadc: add MT6739
+
+Four sensors on AUXADC channel 11. The calibration comes from the efuse words that the
+bootloader leaves in /chosen/atag,devinfo; conversion as in the vendor kernel.
+
+---
+diff --git a/drivers/thermal/mediatek/auxadc_thermal.c b/drivers/thermal/mediatek/auxadc_thermal.c
+index 9ee2e7283..aafe838a4 100644
+--- a/drivers/thermal/mediatek/auxadc_thermal.c
++++ b/drivers/thermal/mediatek/auxadc_thermal.c
+@@ -296,6 +296,29 @@ enum mtk_thermal_version {
+ #define MT8365_TS2 1
+ #define MT8365_TS3 2
+ 
++/* MT6739 */
++#define MT6739_TEMP_AUXADC_CHANNEL	11
++#define MT6739_CALIBRATION		165
++#define MT6739_NUM_CONTROLLER		1
++#define MT6739_NUM_BANKS		1
++#define MT6739_NUM_SENSORS		4
++
++/*
++ * MT6739 calibration: efuse words 102 to 104 of the array that the bootloader puts in
++ * /chosen/atag,devinfo (the first cell of the property is the number of words).
++ */
++#define MT6739_DEVINFO_CALIB		(1 + 102)
++#define MT6739_CAL0_VTS1(x)		((x) & 0x1ff)
++#define MT6739_CAL0_VTS2(x)		(((x) >> 9) & 0x1ff)
++#define MT6739_CAL0_VTS3(x)		(((x) >> 18) & 0x1ff)
++#define MT6739_CAL0_ID			BIT(27)
++#define MT6739_CAL0_VALID		BIT(28)
++#define MT6739_CAL0_O_SLOPE_SIGN	BIT(29)
++#define MT6739_CAL1_ADC_GE(x)		(((x) >> 10) & 0x3ff)
++#define MT6739_CAL1_DEGC_CALI(x)	(((x) >> 20) & 0x3f)
++#define MT6739_CAL1_O_SLOPE(x)		(((x) >> 26) & 0x3f)
++#define MT6739_CAL2_VTSABB(x)		((x) & 0x1ff)
++
+ struct mtk_thermal;
+ 
+ struct thermal_bank_cfg {
+@@ -325,6 +348,7 @@ struct mtk_thermal_data {
+ 	u32 apmixed_buffer_ctl_reg;
+ 	u32 apmixed_buffer_ctl_mask;
+ 	u32 apmixed_buffer_ctl_set;
++	bool calib_from_devinfo;
+ };
+ 
+ struct mtk_thermal {
+@@ -552,6 +576,41 @@ static const struct mtk_thermal_data mt2701_thermal_data = {
+  * Voltage Scaling) unit makes its decisions based on the same bank
+  * data.
+  */
++static const int mt6739_bank_data[MT6739_NUM_SENSORS] = { 0, 1, 2, 3 };
++static const int mt6739_msr[MT6739_NUM_SENSORS] = {
++	TEMP_MSR0, TEMP_MSR1, TEMP_MSR2, TEMP_MSR3
++};
++static const int mt6739_adcpnp[MT6739_NUM_SENSORS] = {
++	TEMP_ADCPNP0, TEMP_ADCPNP1, TEMP_ADCPNP2, TEMP_ADCPNP3
++};
++/* Three sensors near the CPU and GPU, one in the analog baseband (ABB). */
++static const int mt6739_mux_values[MT6739_NUM_SENSORS] = { 0, 1, 2, 16 };
++static const int mt6739_tc_offset[MT6739_NUM_CONTROLLER] = { 0 };
++
++static const struct mtk_thermal_data mt6739_thermal_data = {
++	.auxadc_channel = MT6739_TEMP_AUXADC_CHANNEL,
++	.num_banks = MT6739_NUM_BANKS,
++	.num_sensors = MT6739_NUM_SENSORS,
++	.cali_val = MT6739_CALIBRATION,
++	.num_controller = MT6739_NUM_CONTROLLER,
++	.controller_offset = mt6739_tc_offset,
++	.need_switch_bank = false,
++	.bank_data = {
++		{
++			.num_sensors = MT6739_NUM_SENSORS,
++			.sensors = mt6739_bank_data,
++		},
++	},
++	.msr = mt6739_msr,
++	.adcpnp = mt6739_adcpnp,
++	.sensor_mux_values = mt6739_mux_values,
++	.version = MTK_THERMAL_V1,
++	.apmixed_buffer_ctl_reg = APMIXED_SYS_TS_CON1,
++	.apmixed_buffer_ctl_mask = (u32)~GENMASK(5, 4),
++	.apmixed_buffer_ctl_set = 0,
++	.calib_from_devinfo = true,
++};
++
+ static const struct mtk_thermal_data mt8365_thermal_data = {
+ 	.auxadc_channel = MT8365_TEMP_AUXADC_CHANNEL,
+ 	.num_banks = MT8365_NUM_BANKS,
+@@ -1070,6 +1129,57 @@ static int mtk_thermal_extract_efuse_v3(struct mtk_thermal *mt, u32 *buf)
+ 	return 0;
+ }
+ 
++/* The vendor's limits for each field (eDataCorrector()); out of them it uses the default. */
++static s32 mt6739_calib_check(struct device *dev, const char *name, s32 val, s32 min, s32 max,
++			      s32 def)
++{
++	if (val >= min && val <= max)
++		return val;
++	dev_warn(dev, "bad calibration: %s = %d\n", name, val);
++	return def;
++}
++
++static void mtk_thermal_calib_mt6739(struct device *dev, struct mtk_thermal *mt)
++{
++	struct device_node *chosen = of_find_node_by_path("/chosen");
++	const __le32 *w = NULL;
++	u32 cal[3];
++	int i, len = 0;
++
++	/* gain error in 1/10000, zero by default: raw_to_mcelsius_v1() adds it to 10000 */
++	mt->adc_ge = 0;
++
++	/* The bootloader copies the array from memory: little-endian, unlike normal properties. */
++	if (chosen)
++		w = of_get_property(chosen, "atag,devinfo", &len);
++	if (!w || len < (MT6739_DEVINFO_CALIB + 3) * (int)sizeof(*w)) {
++		dev_warn(dev, "no calibration from the bootloader, temperatures are approximate\n");
++		goto out;
++	}
++	for (i = 0; i < 3; i++)
++		cal[i] = le32_to_cpu(w[MT6739_DEVINFO_CALIB + i]);
++	if (!(cal[0] & MT6739_CAL0_VALID)) {
++		dev_warn(dev, "sensors not calibrated, temperatures are approximate\n");
++		goto out;
++	}
++
++	mt->adc_ge = mt6739_calib_check(dev, "adc_ge", MT6739_CAL1_ADC_GE(cal[1]), 265, 758, 512);
++	mt->adc_ge = (mt->adc_ge - 512) * 10000 / 4096;
++	mt->degc_cali = mt6739_calib_check(dev, "degc_cali", MT6739_CAL1_DEGC_CALI(cal[1]),
++					   1, 63, 40);
++	mt->vts[0] = mt6739_calib_check(dev, "vts1", MT6739_CAL0_VTS1(cal[0]), 0, 484, 260);
++	mt->vts[1] = mt6739_calib_check(dev, "vts2", MT6739_CAL0_VTS2(cal[0]), 0, 484, 260);
++	mt->vts[2] = mt6739_calib_check(dev, "vts3", MT6739_CAL0_VTS3(cal[0]), 0, 484, 260);
++	mt->vts[3] = mt6739_calib_check(dev, "vtsabb", MT6739_CAL2_VTSABB(cal[2]), 0, 484, 260);
++	if (cal[0] & MT6739_CAL0_ID) {
++		mt->o_slope = MT6739_CAL1_O_SLOPE(cal[1]);
++		if (cal[0] & MT6739_CAL0_O_SLOPE_SIGN)
++			mt->o_slope = -mt->o_slope;
++	}
++out:
++	of_node_put(chosen);
++}
++
+ static int mtk_thermal_get_calibration_data(struct device *dev,
+ 					    struct mtk_thermal *mt)
+ {
+@@ -1086,6 +1196,11 @@ static int mtk_thermal_get_calibration_data(struct device *dev,
+ 	mt->degc_cali = 40;
+ 	mt->o_slope = 0;
+ 
++	if (mt->conf->calib_from_devinfo) {
++		mtk_thermal_calib_mt6739(dev, mt);
++		return 0;
++	}
++
+ 	cell = nvmem_cell_get(dev, "calibration-data");
+ 	if (IS_ERR(cell)) {
+ 		if (PTR_ERR(cell) == -EPROBE_DEFER)
+@@ -1133,6 +1248,10 @@ static int mtk_thermal_get_calibration_data(struct device *dev,
+ }
+ 
+ static const struct of_device_id mtk_thermal_of_match[] = {
++	{
++		.compatible = "mediatek,mt6739-thermal",
++		.data = (void *)&mt6739_thermal_data,
++	},
+ 	{
+ 		.compatible = "mediatek,mt8173-thermal",
+ 		.data = (void *)&mt8173_thermal_data,

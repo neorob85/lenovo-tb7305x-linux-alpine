@@ -14,11 +14,15 @@ checkout() { # repo commit directory
 
 echo "== kernel (about 250 MB)"
 checkout "$KERNEL_REPO" "$KERNEL_COMMIT" "$KERNEL"
-if [ -e "$KERNEL/.tb7305x-patched" ]; then
+SUM=$(cat "$ROOT"/patches/*.patch | sha256sum | cut -d' ' -f1)
+if [ "$(cat "$KERNEL/.tb7305x-patched" 2>/dev/null || true)" = "$SUM" ]; then
 	echo "patches already applied"
 else
+	# start again from the clean commit: the tree may have an older version of the patches
+	git -C "$KERNEL" checkout -q -f HEAD
+	git -C "$KERNEL" clean -fdq
 	for p in "$ROOT"/patches/*.patch; do echo "  $(basename "$p")"; git -C "$KERNEL" apply --whitespace=nowarn "$p"; done
-	touch "$KERNEL/.tb7305x-patched"
+	echo "$SUM" > "$KERNEL/.tb7305x-patched"
 fi
 
 echo "== apk.static"

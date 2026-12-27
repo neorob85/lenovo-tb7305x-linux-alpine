@@ -29,7 +29,8 @@ There is no desktop.
 | Bluetooth | ✅ scan, pairing and data transfer tested with a PC. Keyboards, mice and remotes: enabled, not tested. Audio: not set up |
 | Wall charger, power off | ❓ there is a driver, not tested |
 | GPU, video decoder | ❌ software rendering only |
-| CPU frequency and temperature | ❌ fixed at about 950 MHz |
+| CPU frequency | ✅ 299 to 1274 MHz, stock voltages, `schedutil` |
+| CPU temperature | ✅ slows down at 80 °C, turns off at 110 °C (neither reached in the tests) |
 | Suspend | ❌ disabled |
 | Accelerometer, proximity, cameras, microSD | ❌ not described in the device tree |
 | Modem, GPS, FM | ❌ |

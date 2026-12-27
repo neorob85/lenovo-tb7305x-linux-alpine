@@ -235,6 +235,8 @@ Useful to know:
 ## Updating the kernel
 
 ```
+git pull
+scripts/fetch-sources.sh
 scripts/build-kernel.sh
 scripts/ssh.sh 'sync; reboot-to bootloader'
 fastboot flash boot out/boot.img

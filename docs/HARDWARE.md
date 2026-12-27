@@ -39,6 +39,19 @@
 - `fastboot boot` uses the device tree of the installed `boot` partition: **do not use it**.
 - Only about 100 characters of the command line survive: the real one is built into the kernel.
 
+## CPU frequency and temperature
+
+- 16 steps from 299 MHz (0.95 V) to 1274 MHz (1.306 V): the vendor's "FY" table, the one the stock
+  Android used on this tablet (efuse segment `0xed`). **Other tablets can have a different segment**:
+  the vendor kernel limits segments `0xae` and `0x2e` to 1105 MHz. Read yours with
+  `hexdump -s 124 -n 1 -e '1/1 "%02x\n"' "/proc/device-tree/chosen/atag,devinfo"` before you load
+  the CPU heavily; if it is one of those, remove the steps above 1105 MHz from `cluster0_opp`.
+- Four sensors, read through AUXADC channel 11 by the thermal controller at `0x1100b000`. The factory
+  calibration is in efuse words 102 to 104, which LK passes in `/chosen/atag,devinfo`.
+- Tested: each step, 9225 random changes under load, 6 minutes at full load with no errors. The
+  highest temperature was 72 °C, out of a wall mount.
+- Temperature in 1/1000 °C: `cat /sys/class/thermal/thermal_zone0/temp`.
+
 ## Speaker (not listened to yet)
 
 ```
