@@ -1,0 +1,5 @@
+#!/sbin/openrc-run
+description="Charging current limit for the kind of USB port"
+command=/usr/local/sbin/usb-charge-limit
+supervisor=supervise-daemon
+respawn_delay=10

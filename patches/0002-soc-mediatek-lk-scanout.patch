@@ -1,0 +1,170 @@
+soc: mediatek: hand the framebuffer left on by LK to simpledrm
+
+---
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index cdc3ff1f3..0dc51b7bb 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -11,3 +11,4 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
++obj-$(CONFIG_ARCH_MEDIATEK) += mt6739-lk-scanout.o
+diff --git a/drivers/soc/mediatek/mt6739-lk-scanout.c b/drivers/soc/mediatek/mt6739-lk-scanout.c
+new file mode 100644
+index 000000000..5f5b92379
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6739-lk-scanout.c
+@@ -0,0 +1,152 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Keep the bootloader's DSI video panel running on MT6739 and hand it to simpledrm.
++ *
++ * LK leaves OVL0 -> RDMA0 -> DSI0 running. RDMA0 is switched to memory mode, so it reads
++ * a frame of LK's video memory directly, and that frame is registered as a
++ * "simple-framebuffer" device. The address is taken from LK's /chosen tag, because it can
++ * differ between a normal and a recovery boot.
++ *
++ * Register sequence from mt6739-rdma-scanout.c by eabeukes (rufus-cuff project).
++ *
++ * DT: compatible = "lenovo,tb7305x-lk-scanout"; reg = <RDMA0>, <OVL0>; width; height; stride;
++ */
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_data/simplefb.h>
++#include <linux/platform_device.h>
++#include <linux/unaligned.h>
++
++#define OVL_SRC_CON		0x02c
++
++#define RDMA_GLOBAL_CON		0x010
++#define RDMA_MODE_MEMORY	BIT(1)
++#define RDMA_SIZE_CON_0		0x014
++#define RDMA_SIZE_CON_1		0x018
++#define RDMA_MEM_CON		0x024
++#define RDMA_MEM_FMT_XRGB8888	0x20
++#define RDMA_MEM_SRC_PITCH	0x02c
++#define RDMA_MEM_START_ADDR	0xf00
++
++/* struct tag_videolfb of the vendor kernel, little endian */
++#define TAG_FB_BASE		0
++#define TAG_VRAM		16
++#define TAG_NAME		20
++
++static int lk_scanout_find_vram(struct device *dev, u64 *base, u32 *size)
++{
++	const char *name = "?";
++	u32 hi, lo;
++	const u8 *tag;
++	int len;
++
++	tag = of_get_property(of_chosen, "atag,videolfb", &len);
++	if (tag && len > TAG_NAME) {
++		*base = get_unaligned_le64(tag + TAG_FB_BASE);
++		*size = get_unaligned_le32(tag + TAG_VRAM);
++		if (strnlen(tag + TAG_NAME, len - TAG_NAME) < len - TAG_NAME)
++			name = tag + TAG_NAME;
++		dev_info(dev, "LK panel %s, vram %#llx + %#x\n", name, *base, *size);
++		return 0;
++	}
++
++	/*
++	 * Separate properties: the stock DTB ships them with placeholder values, ours does
++	 * not, so when they exist here LK wrote them.
++	 */
++	if (of_property_read_u32(of_chosen, "atag,videolfb-fb_base_h", &hi) ||
++	    of_property_read_u32(of_chosen, "atag,videolfb-fb_base_l", &lo) ||
++	    of_property_read_u32(of_chosen, "atag,videolfb-vramSize", size))
++		return -ENODEV;
++	*base = (u64)hi << 32 | lo;
++	dev_info(dev, "LK vram %#llx + %#x (separate tags)\n", *base, *size);
++	return 0;
++}
++
++static int lk_scanout_probe(struct platform_device *pdev)
++{
++	struct simplefb_platform_data pd = { .format = "x8r8g8b8" };
++	struct device *dev = &pdev->dev;
++	struct platform_device *fb;
++	void __iomem *rdma, *ovl;
++	u32 vram, frame, width, height, stride;
++	struct resource res;
++	u64 base;
++	int ret;
++
++	if (of_property_read_u32(dev->of_node, "width", &width) ||
++	    of_property_read_u32(dev->of_node, "height", &height) ||
++	    of_property_read_u32(dev->of_node, "stride", &stride))
++		return dev_err_probe(dev, -EINVAL, "missing geometry\n");
++
++	rdma = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(rdma))
++		return PTR_ERR(rdma);
++	ovl = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(ovl))
++		return PTR_ERR(ovl);
++
++	ret = lk_scanout_find_vram(dev, &base, &vram);
++	if (ret)
++		return dev_err_probe(dev, ret, "no framebuffer tag from LK\n");
++
++	frame = stride * height;
++	if (!base || upper_32_bits(base) || vram < frame)
++		return dev_err_probe(dev, -EINVAL, "unusable vram\n");
++	/* The last whole frame: LK shows its logo from the first ones. */
++	base += (u64)(min(vram / frame, 3U) - 1) * frame;
++
++	dev_info(dev, "before: OVL SRC %#x, RDMA GLOBAL %#x SIZE %#x x %#x MEM %#x PITCH %#x ADDR %#x\n",
++		 readl(ovl + OVL_SRC_CON), readl(rdma + RDMA_GLOBAL_CON),
++		 readl(rdma + RDMA_SIZE_CON_0), readl(rdma + RDMA_SIZE_CON_1),
++		 readl(rdma + RDMA_MEM_CON), readl(rdma + RDMA_MEM_SRC_PITCH),
++		 readl(rdma + RDMA_MEM_START_ADDR));
++
++	/* RDMA fetches exactly what LK programmed: never scan with a different geometry. */
++	if ((readl(rdma + RDMA_SIZE_CON_0) & 0xfff) != width ||
++	    (readl(rdma + RDMA_SIZE_CON_1) & 0xfffff) != height)
++		return dev_err_probe(dev, -EINVAL, "LK's mode is not %ux%u, display left alone\n",
++				     width, height);
++
++	writel(0, ovl + OVL_SRC_CON);
++	writel(lower_32_bits(base), rdma + RDMA_MEM_START_ADDR);
++	writel(stride, rdma + RDMA_MEM_SRC_PITCH);
++	writel(RDMA_MEM_FMT_XRGB8888, rdma + RDMA_MEM_CON);
++	writel(readl(rdma + RDMA_GLOBAL_CON) | RDMA_MODE_MEMORY, rdma + RDMA_GLOBAL_CON);
++
++	pd.width = width;
++	pd.height = height;
++	pd.stride = stride;
++	res = (struct resource)DEFINE_RES_MEM(base, frame);
++	fb = platform_device_register_resndata(NULL, "simple-framebuffer", 0, &res, 1,
++					       &pd, sizeof(pd));
++	if (IS_ERR(fb))
++		return dev_err_probe(dev, PTR_ERR(fb), "cannot register the framebuffer\n");
++
++	dev_info(dev, "scanning %pR, %ux%u stride %u\n", &res, width, height, stride);
++	return 0;
++}
++
++static const struct of_device_id lk_scanout_of_match[] = {
++	{ .compatible = "lenovo,tb7305x-lk-scanout" },
++	{ }
++};
++
++static struct platform_driver lk_scanout_driver = {
++	.probe = lk_scanout_probe,
++	.driver = {
++		.name = "mt6739-lk-scanout",
++		.of_match_table = lk_scanout_of_match,
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int __init lk_scanout_init(void)
++{
++	return platform_driver_register(&lk_scanout_driver);
++}
++subsys_initcall(lk_scanout_init);
++
++MODULE_DESCRIPTION("MT6739 scanout of the bootloader framebuffer");
++MODULE_LICENSE("GPL");

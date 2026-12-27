@@ -1,0 +1,929 @@
+soc: mediatek: mt6739-consys: calibration and Bluetooth
+
+CONSYS changes and the Bluetooth driver come from the Rufus Cuff port by eabeukes
+(https://github.com/eabeukes/rufus-cuff).
+
+---
+diff --git a/drivers/bluetooth/Makefile b/drivers/bluetooth/Makefile
+index bafc26250..12827c213 100644
+--- a/drivers/bluetooth/Makefile
++++ b/drivers/bluetooth/Makefile
+@@ -50,3 +50,4 @@ hci_uart-$(CONFIG_BT_HCIUART_AG6XX)	+= hci_ag6xx.o
+ hci_uart-$(CONFIG_BT_HCIUART_MRVL)	+= hci_mrvl.o
+ hci_uart-$(CONFIG_BT_HCIUART_AML)	+= hci_aml.o
+ hci_uart-objs				:= $(hci_uart-y)
++obj-$(CONFIG_BT) += btmt6739.o
+diff --git a/drivers/bluetooth/btmt6739.c b/drivers/bluetooth/btmt6739.c
+new file mode 100644
+index 000000000..c63909921
+--- /dev/null
++++ b/drivers/bluetooth/btmt6739.c
+@@ -0,0 +1,284 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Bluetooth on the MT6739 connectivity combo (Rufus Cuff): an HCI device whose packets
++ * travel as STP type 0 over BTIF through the CONSYS driver (soc/mediatek/mt6739-consys.c),
++ * H4-framed as the vendor's /dev/stpbt carried them.
++ *
++ * At every power-on, setup() replays stock's init for CONSYS chips (libbluetooth_mtk_pure's
++ * bt_init_script_consys) from the watch's BT NVRAM: without it the controller runs but its
++ * receiver hears nothing.
++ */
++#include <linux/firmware.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/soc/mediatek/mt6739-consys.h>
++#include <linux/unaligned.h>
++
++#include <net/bluetooth/bluetooth.h>
++#include <net/bluetooth/hci_core.h>
++
++struct btmt6739 {
++	struct hci_dev *hdev;
++	struct sk_buff *rx_skb;		/* packet being reassembled */
++	unsigned int rx_hdr;		/* header bytes of the current packet type */
++	unsigned int rx_need;		/* bytes still missing */
++	bool rx_payload;		/* header done, rx_need counts the payload */
++};
++
++/*
++ * The firmware (MT0699, LMP 4.2 subversion 0x326) runs the Bluetooth 4.0 LE commands but
++ * reports octets 25-28 of Read Local Supported Commands as zero. The core then leaves the LE
++ * event mask without advertising reports, and scans find nothing. Mark them supported.
++ */
++static void btmt6739_fix_commands(struct sk_buff *skb)
++{
++	static const u8 le_cmds[] = { 0xf7, 0xff, 0xff, 0x7f };	/* octets 25-28 */
++	u8 *ev = skb->data;
++
++	if (hci_skb_pkt_type(skb) != HCI_EVENT_PKT || skb->len < 6 + 64 ||
++	    ev[0] != HCI_EV_CMD_COMPLETE || get_unaligned_le16(ev + 3) != HCI_OP_READ_LOCAL_COMMANDS ||
++	    ev[5])
++		return;
++	memcpy(ev + 6 + 25, le_cmds, sizeof(le_cmds));
++}
++
++/* H4 packets from the chip, possibly split or joined across STP packets. */
++static void btmt6739_recv(void *priv, const u8 *data, size_t len)
++{
++	struct btmt6739 *bt = priv;
++	struct sk_buff *skb;
++	size_t n;
++
++	while (len) {
++		if (!bt->rx_skb) {
++			switch (data[0]) {
++			case HCI_EVENT_PKT: bt->rx_hdr = HCI_EVENT_HDR_SIZE; break;
++			case HCI_ACLDATA_PKT: bt->rx_hdr = HCI_ACL_HDR_SIZE; break;
++			case HCI_SCODATA_PKT: bt->rx_hdr = HCI_SCO_HDR_SIZE; break;
++			case HCI_ISODATA_PKT: bt->rx_hdr = HCI_ISO_HDR_SIZE; break;
++			default:
++				bt_dev_err(bt->hdev, "unknown packet type 0x%02x, dropping %zu bytes",
++					   data[0], len);
++				bt->hdev->stat.err_rx++;
++				return;
++			}
++			bt->rx_skb = bt_skb_alloc(HCI_MAX_FRAME_SIZE, GFP_KERNEL);
++			if (!bt->rx_skb)
++				return;
++			hci_skb_pkt_type(bt->rx_skb) = data[0];
++			bt->rx_need = bt->rx_hdr;
++			bt->rx_payload = false;
++			data++;
++			len--;
++			continue;
++		}
++
++		skb = bt->rx_skb;
++		n = min_t(size_t, len, bt->rx_need);
++		if (skb->len + n > HCI_MAX_FRAME_SIZE) {
++			bt_dev_err(bt->hdev, "packet too long");
++			kfree_skb(skb);
++			bt->rx_skb = NULL;
++			return;
++		}
++		skb_put_data(skb, data, n);
++		data += n;
++		len -= n;
++		bt->rx_need -= n;
++		if (bt->rx_need)
++			continue;
++
++		if (!bt->rx_payload) {
++			bt->rx_payload = true;
++			switch (hci_skb_pkt_type(skb)) {
++			case HCI_EVENT_PKT: bt->rx_need = skb->data[1]; break;
++			case HCI_ACLDATA_PKT: bt->rx_need = get_unaligned_le16(skb->data + 2); break;
++			case HCI_SCODATA_PKT: bt->rx_need = skb->data[2]; break;
++			case HCI_ISODATA_PKT: bt->rx_need = get_unaligned_le16(skb->data + 2) & 0x3fff; break;
++			}
++			if (bt->rx_need)
++				continue;
++		}
++		bt->rx_skb = NULL;
++		bt->hdev->stat.byte_rx += skb->len;
++		btmt6739_fix_commands(skb);
++		hci_recv_frame(bt->hdev, skb);
++	}
++}
++
++static int btmt6739_open(struct hci_dev *hdev)
++{
++	struct btmt6739 *bt = hci_get_drvdata(hdev);
++
++	return mt6739_consys_bt_open(btmt6739_recv, bt);
++}
++
++static int btmt6739_close(struct hci_dev *hdev)
++{
++	struct btmt6739 *bt = hci_get_drvdata(hdev);
++
++	mt6739_consys_bt_close();
++	kfree_skb(bt->rx_skb);
++	bt->rx_skb = NULL;
++	return 0;
++}
++
++static int btmt6739_send(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	int ret;
++
++	memcpy(skb_push(skb, 1), &hci_skb_pkt_type(skb), 1);
++	ret = mt6739_consys_bt_send(skb->data, skb->len);
++	if (ret) {
++		hdev->stat.err_tx++;
++		return ret;	/* hci_send_frame() frees the skb on errors */
++	}
++	hdev->stat.byte_tx += skb->len;
++	switch (hci_skb_pkt_type(skb)) {
++	case HCI_COMMAND_PKT: hdev->stat.cmd_tx++; break;
++	case HCI_ACLDATA_PKT: hdev->stat.acl_tx++; break;
++	case HCI_SCODATA_PKT: hdev->stat.sco_tx++; break;
++	}
++	kfree_skb(skb);
++	return 0;
++}
++
++/* MediaTek's vendor command for the public address (as btmtk_set_bdaddr). */
++static int btmt6739_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
++{
++	struct sk_buff *skb;
++
++	skb = __hci_cmd_sync(hdev, 0xfc1a, 6, bdaddr, HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++	kfree_skb(skb);
++	return 0;
++}
++
++static int btmt6739_cmd(struct hci_dev *hdev, u16 opcode, const u8 *param, u32 len)
++{
++	struct sk_buff *skb = __hci_cmd_sync(hdev, opcode, len, param, HCI_INIT_TIMEOUT);
++
++	if (IS_ERR(skb)) {
++		bt_dev_err(hdev, "vendor command 0x%04x failed (%ld)", opcode, PTR_ERR(skb));
++		return PTR_ERR(skb);
++	}
++	kfree_skb(skb);
++	return 0;
++}
++
++/*
++ * Android's /data/nvram/APCFG/APRDEB/BT_Addr (ap_nvram_btradio_struct): address at 0 (most
++ * significant byte first), Radio[6] at 12, Sleep[7] at 18, TxPWOffset[3] at 27. The
++ * commands carry two (radio) and three (TX power) extension bytes after those, sent as zero:
++ * zero in this watch's NVRAM too, so their NVRAM offsets were not pinned down. The core's
++ * HCI Reset after setup() stands in for the reset that ends stock's script.
++ */
++#define BT_NVRAM		"mt6739-bt-nvram.bin"
++#define BT_NVRAM_ADDR		0
++#define BT_NVRAM_RADIO		12
++#define BT_NVRAM_SLEEP		18
++#define BT_NVRAM_TX_POWER	27
++
++static int btmt6739_setup(struct hci_dev *hdev)
++{
++	const struct firmware *fw;
++	const u8 *nv;
++	u8 p[8] = { };
++	int i, ret;
++
++	ret = request_firmware(&fw, BT_NVRAM, hdev->dev.parent);
++	if (ret)
++		return ret;
++	if (fw->size < BT_NVRAM_TX_POWER + 3) {
++		bt_dev_err(hdev, "%s too short (%zu bytes)", BT_NVRAM, fw->size);
++		release_firmware(fw);
++		return -EINVAL;
++	}
++	nv = fw->data;
++
++	if (memchr_inv(nv + BT_NVRAM_ADDR, 0, 6)) {
++		for (i = 0; i < 6; i++)
++			p[i] = nv[BT_NVRAM_ADDR + 5 - i];
++		ret = btmt6739_cmd(hdev, 0xfc1a, p, 6);
++	}
++	memcpy(p, nv + BT_NVRAM_RADIO, 6);
++	p[6] = p[7] = 0;
++	if (!ret)
++		ret = btmt6739_cmd(hdev, 0xfc79, p, 8);
++	memcpy(p, nv + BT_NVRAM_TX_POWER, 3);
++	memset(p + 3, 0, 3);
++	if (!ret)
++		ret = btmt6739_cmd(hdev, 0xfc93, p, 6);
++	if (!ret)
++		ret = btmt6739_cmd(hdev, 0xfc7a, nv + BT_NVRAM_SLEEP, 7);
++	release_firmware(fw);
++	return ret;
++}
++
++static int btmt6739_probe(struct platform_device *pdev)
++{
++	struct btmt6739 *bt;
++	struct hci_dev *hdev;
++	int ret;
++
++	/*
++	 * hci_register_dev() powers the device on once; if that open fails, the core never
++	 * retries and the adapter stays in setup, invisible to mgmt (bluetoothd).
++	 */
++	ret = mt6739_consys_probed();
++	if (ret)
++		return ret;
++
++	bt = devm_kzalloc(&pdev->dev, sizeof(*bt), GFP_KERNEL);
++	if (!bt)
++		return -ENOMEM;
++	hdev = hci_alloc_dev();
++	if (!hdev)
++		return -ENOMEM;
++	bt->hdev = hdev;
++	hdev->bus = HCI_UART;
++	hci_set_drvdata(hdev, bt);
++	SET_HCIDEV_DEV(hdev, &pdev->dev);
++	hdev->open = btmt6739_open;
++	hdev->close = btmt6739_close;
++	hdev->send = btmt6739_send;
++	hdev->setup = btmt6739_setup;
++	hdev->set_bdaddr = btmt6739_set_bdaddr;
++	/* Closing switches the BT function off in WMT, which forgets the setup. */
++	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
++	platform_set_drvdata(pdev, bt);
++
++	ret = hci_register_dev(hdev);
++	if (ret)
++		hci_free_dev(hdev);
++	return ret;
++}
++
++static void btmt6739_remove(struct platform_device *pdev)
++{
++	struct btmt6739 *bt = platform_get_drvdata(pdev);
++
++	hci_unregister_dev(bt->hdev);
++	hci_free_dev(bt->hdev);
++}
++
++static const struct of_device_id btmt6739_of_match[] = {
++	{ .compatible = "rufus,mt6739-bluetooth" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, btmt6739_of_match);
++
++static struct platform_driver btmt6739_driver = {
++	.probe = btmt6739_probe,
++	.remove = btmt6739_remove,
++	.driver = {
++		.name = "btmt6739",
++		.of_match_table = btmt6739_of_match,
++	},
++};
++module_platform_driver(btmt6739_driver);
++
++MODULE_DESCRIPTION("Bluetooth over the MT6739 CONSYS (STP)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/pmdomain/mediatek/mt6739-pm-domains.h b/drivers/pmdomain/mediatek/mt6739-pm-domains.h
+index 138fe6413..f978bd38c 100644
+--- a/drivers/pmdomain/mediatek/mt6739-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6739-pm-domains.h
+@@ -25,7 +25,8 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6739[] = {
+ 		.ctl_offs = MT6739_SPM_CONN_PWR_CON,
+ 		.pwr_sta_offs = MT6739_SPM_PWR_STATUS,
+ 		.pwr_sta2nd_offs = MT6739_SPM_PWR_STATUS_2ND,
+-		.caps = MTK_SCPD_NO_STAY_ON,
++		/* consys keeps it up through system suspend while Bluetooth is on (it wakes us) */
++		.caps = MTK_SCPD_NO_STAY_ON | MTK_SCPD_ACTIVE_WAKEUP,
+ 		.bp_cfg = {
+ 			BUS_PROT_WR(INFRA, MT6739_TOP_AXI_PROT_EN_CONN,
+ 				    MT6739_INFRA_TOPAXI_PROTECTEN_SET,
+diff --git a/drivers/soc/mediatek/mt6739-consys.c b/drivers/soc/mediatek/mt6739-consys.c
+index 92b37a8cf..550d54fbf 100644
+--- a/drivers/soc/mediatek/mt6739-consys.c
++++ b/drivers/soc/mediatek/mt6739-consys.c
+@@ -1,5 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* MT6739 connectivity subsystem (CONSYS) power control and WMT firmware bring-up. */
++/*
++ * MT6739 connectivity subsystem (CONSYS) power control and WMT firmware bring-up.
++ * Rufus Cuff: plus Bluetooth (STP type 0) for drivers/bluetooth/btmt6739.c.
++ */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
+@@ -11,11 +14,13 @@
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/kfifo.h>
++#include <linux/kthread.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+@@ -50,6 +55,8 @@
+ #define BTIF_TRI_LVL		0x60
+ #define BTIF_TRI_LVL_TX		GENMASK(3, 0)
+ #define BTIF_TRI_LVL_RX		GENMASK(6, 4)
++#define BTIF_WAK		0x64	/* ap_wakeup_consys, active low */
++#define BTIF_WAK_BIT		BIT(0)
+ #define BTIF_HANDSHAKE		0x6c
+ #define BTIF_HANDSHAKE_EN	BIT(0)
+ 
+@@ -57,7 +64,9 @@
+ #define TOPRGU_KEY		0x88000000
+ #define TOPRGU_CONN_RST		BIT(12)
+ 
++#define STP_TYPE_BT		0
+ #define STP_TYPE_WMT		4
++#define STP_MAX_LEN		2048
+ #define WMT_PATCH_HDR		28
+ #define WMT_PATCH_FRAG		1000
+ #define WMT_TIMEOUT_MS		2000
+@@ -74,6 +83,8 @@ struct mt6739_consys {
+ 	phys_addr_t emi_base;
+ 	void __iomem *btif;
+ 	struct clk *btif_clk;
++	int irq;
++	bool irq_wake;
+ 	DECLARE_KFIFO(rx, u8, 4096);
+ 	spinlock_t rx_lock;
+ 	wait_queue_head_t rx_wait;
+@@ -82,9 +93,18 @@ struct mt6739_consys {
+ 	u8 evt[256];
+ 	bool stp_full;
+ 	u8 txseq, txack, rxseq;
++	u8 txacked;			/* last of our seqs the chip has acked */
++	wait_queue_head_t tx_wait;	/* send window opened */
++	struct mutex tx_lock;		/* one STP packet or ack on BTIF at a time */
+ 	struct mutex lock;
+ 	unsigned int users;
++	bool asleep;			/* WMT sleep sent for system suspend */
+ 	bool debugfs_on;
++	/* Bluetooth: while open, bt_task owns rxbuf and hands type 0 payloads to bt_recv. */
++	struct task_struct *bt_task;
++	void (*bt_recv)(void *priv, const u8 *data, size_t len);
++	void *bt_priv;
++	u8 bt_pkt[STP_MAX_LEN];
+ };
+ 
+ static struct mt6739_consys *mt6739_consys;
+@@ -227,20 +247,39 @@ static int mt6739_consys_btif_send(struct mt6739_consys *cs, const u8 *p, size_t
+ 	return ret;
+ }
+ 
+-static int mt6739_consys_stp_send(struct mt6739_consys *cs, const u8 *payload, size_t len)
++/* Packets the chip has not acked yet (FULL mode); we keep at most STP_TX_WINDOW. */
++#define STP_TX_WINDOW		4
++
++static unsigned int mt6739_consys_stp_unacked(struct mt6739_consys *cs)
++{
++	return (cs->txseq - READ_ONCE(cs->txacked) - 1) & 7;
++}
++
++static int mt6739_consys_stp_send(struct mt6739_consys *cs, unsigned int type,
++				  const u8 *payload, size_t len)
+ {
+ 	u8 hdr[4], crc[2];
+ 	int ret;
+ 
++	if (len >= STP_MAX_LEN)
++		return -EMSGSIZE;
++
++	/* Acks arrive through stp_pop (the BT thread, or wmt_recv for one-reply commands). */
++	if (cs->stp_full && !wait_event_timeout(cs->tx_wait,
++			mt6739_consys_stp_unacked(cs) < STP_TX_WINDOW, HZ))
++		dev_warn_ratelimited(cs->dev, "STP: no ack for %u packets, sending anyway\n",
++				     mt6739_consys_stp_unacked(cs));
++
++	mutex_lock(&cs->tx_lock);
+ 	if (cs->stp_full) {
+-		hdr[0] = 0x80 | cs->txseq << 3 | cs->txack;
++		hdr[0] = 0x80 | cs->txseq << 3 | READ_ONCE(cs->txack);
+ 		cs->txseq = (cs->txseq + 1) & 7;
+ 		put_unaligned_le16(crc16(0, payload, len), crc);
+ 	} else {
+ 		hdr[0] = 0x80;
+ 		put_unaligned_le16(0, crc);
+ 	}
+-	hdr[1] = STP_TYPE_WMT << 4 | len >> 8;
++	hdr[1] = type << 4 | len >> 8;
+ 	hdr[2] = len & 0xff;
+ 	hdr[3] = cs->stp_full ? hdr[0] + hdr[1] + hdr[2] : 0;
+ 
+@@ -249,60 +288,129 @@ static int mt6739_consys_stp_send(struct mt6739_consys *cs, const u8 *payload, s
+ 		ret = mt6739_consys_btif_send(cs, payload, len);
+ 	if (!ret)
+ 		ret = mt6739_consys_btif_send(cs, crc, sizeof(crc));
++	mutex_unlock(&cs->tx_lock);
+ 	return ret;
+ }
+ 
+ static int mt6739_consys_stp_ack(struct mt6739_consys *cs)
+ {
+-	u8 hdr[4] = { 0x80 | cs->txack, 0, 0, 0x80 | cs->txack };
++	u8 ack = READ_ONCE(cs->txack);
++	u8 hdr[4] = { 0x80 | ack, 0, 0, 0x80 | ack };
++	int ret;
+ 
+-	return mt6739_consys_btif_send(cs, hdr, sizeof(hdr));
++	mutex_lock(&cs->tx_lock);
++	ret = mt6739_consys_btif_send(cs, hdr, sizeof(hdr));
++	mutex_unlock(&cs->tx_lock);
++	return ret;
+ }
+ 
+-/* Returns the payload length of the next WMT packet, copied to cs->evt. */
+-static int mt6739_consys_wmt_recv(struct mt6739_consys *cs, unsigned int timeout_ms)
++/*
++ * The next whole STP packet in rxbuf: its type, its payload copied to out, and whether it
++ * is new (in FULL mode, a repeated sequence number is not). Data packets are acked; the
++ * chip's ack field releases our send window. In FULL mode a header must carry its
++ * checksum and a sane length, otherwise it is a stray byte and skipped. Returns the
++ * length copied to out, or -EAGAIN until more bytes come.
++ */
++static int mt6739_consys_stp_pop(struct mt6739_consys *cs, unsigned int *type, u8 *out,
++				 size_t outlen, bool *fresh)
+ {
+-	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+ 	u8 *b = cs->rxbuf;
+-	long left;
++	size_t len, copy;
++	unsigned int seq;
+ 	int ret;
+ 
+ 	for (;;) {
+ 		while (cs->rxlen && b[0] != 0x80 && !(cs->stp_full && (b[0] & 0xc0) == 0x80))
+ 			memmove(b, b + 1, --cs->rxlen);
+ 
+-		if (cs->rxlen >= 4) {
+-			size_t len = (b[1] & 0xf) << 8 | b[2];
+-			size_t copy = min(len, sizeof(cs->evt));
+-			unsigned int type = b[1] >> 4, seq = (b[0] >> 3) & 7;
++		if (cs->rxlen < 4)
++			return -EAGAIN;
+ 
+-			if (cs->stp_full && !len) {
+-				cs->rxlen -= 4;
+-				memmove(b, b + 4, cs->rxlen);
+-				continue;
++		len = (b[1] & 0xf) << 8 | b[2];
++		seq = (b[0] >> 3) & 7;
++
++		if (cs->stp_full && (((b[0] + b[1] + b[2]) & 0xff) != b[3] || len > STP_MAX_LEN)) {
++			memmove(b, b + 1, --cs->rxlen);
++			continue;
++		}
++		if (cs->stp_full) {
++			WRITE_ONCE(cs->txacked, b[0] & 7);
++			wake_up(&cs->tx_wait);
++		}
++		if (cs->stp_full && !len) {
++			cs->rxlen -= 4;
++			memmove(b, b + 4, cs->rxlen);
++			continue;
++		}
++		if (cs->rxlen < 6 + len)
++			return -EAGAIN;
++
++		*type = b[1] >> 4;
++		/* Types 5 and 6 are firmware assert text and carry no CRC. */
++		if (cs->stp_full && *type != 5 && *type != 6 &&
++		    crc16(0, b + 4, len) != get_unaligned_le16(b + 4 + len))
++			dev_warn_ratelimited(cs->dev, "STP type %u: CRC mismatch\n", *type);
++		/*
++		 * Cut to outlen: WMT replies only need their start (the calibration event is
++		 * 630 bytes); the BT buffer holds STP_MAX_LEN, so BT payloads are never cut.
++		 */
++		copy = min(len, outlen);
++		memcpy(out, b + 4, copy);
++		*fresh = true;
++		cs->rxlen -= 6 + len;
++		memmove(b, b + 6 + len, cs->rxlen);
++		if (cs->stp_full) {
++			if (seq == cs->rxseq) {
++				WRITE_ONCE(cs->txack, seq);
++				cs->rxseq = (cs->rxseq + 1) & 7;
++			} else {
++				*fresh = false;
+ 			}
+-			if (cs->rxlen >= 6 + len) {
+-				memcpy(cs->evt, b + 4, copy);
+-				cs->rxlen -= 6 + len;
+-				memmove(b, b + 6 + len, cs->rxlen);
+-				if (cs->stp_full) {
+-					if (seq == cs->rxseq) {
+-						cs->txack = seq;
+-						cs->rxseq = (cs->rxseq + 1) & 7;
+-					}
+-					ret = mt6739_consys_stp_ack(cs);
+-					if (ret)
+-						return ret;
+-				}
+-				if (type == STP_TYPE_WMT)
+-					return copy;
+-				dev_dbg(cs->dev, "STP type %u: %*ph\n", type,
+-					(int)min_t(size_t, copy, 32), cs->evt);
+-				continue;
++			ret = mt6739_consys_stp_ack(cs);
++			if (ret)
++				return ret;
++		}
++		return *fresh ? copy : 0;
++	}
++}
++
++/*
++ * Returns the payload length of the next WMT packet, copied to cs->evt. While Bluetooth is
++ * open (its thread parked for a suspend), Bluetooth packets that come meanwhile go to it.
++ */
++static int mt6739_consys_wmt_recv(struct mt6739_consys *cs, unsigned int timeout_ms)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
++	bool bt = cs->bt_task;
++	unsigned int type;
++	bool fresh;
++	long left;
++	int ret;
++
++	for (;;) {
++		if (bt)
++			ret = mt6739_consys_stp_pop(cs, &type, cs->bt_pkt, sizeof(cs->bt_pkt), &fresh);
++		else
++			ret = mt6739_consys_stp_pop(cs, &type, cs->evt, sizeof(cs->evt), &fresh);
++		if (ret >= 0 && fresh && type == STP_TYPE_BT && bt) {
++			cs->bt_recv(cs->bt_priv, cs->bt_pkt, ret);
++			continue;
++		}
++		if (ret >= 0 && fresh && type == STP_TYPE_WMT) {
++			if (bt) {
++				ret = min_t(int, ret, sizeof(cs->evt));
++				memcpy(cs->evt, cs->bt_pkt, ret);
+ 			}
++			return ret;
+ 		}
++		if (ret >= 0) {
++			dev_dbg(cs->dev, "STP type %u: %*ph\n", type, min(ret, 32), cs->evt);
++			continue;
++		}
++		if (ret != -EAGAIN)
++			return ret;
+ 
+-		ret = kfifo_out(&cs->rx, b + cs->rxlen, sizeof(cs->rxbuf) - cs->rxlen);
++		ret = kfifo_out(&cs->rx, cs->rxbuf + cs->rxlen, sizeof(cs->rxbuf) - cs->rxlen);
+ 		if (ret) {
+ 			cs->rxlen += ret;
+ 			continue;
+@@ -314,19 +422,25 @@ static int mt6739_consys_wmt_recv(struct mt6739_consys *cs, unsigned int timeout
+ 	}
+ }
+ 
++
++/* Events with another opcode (the chip sends unsolicited ones, e.g. 0x16) are skipped. */
+ static int mt6739_consys_wmt_cmd(struct mt6739_consys *cs, const char *what,
+ 				 const u8 *cmd, size_t clen, const u8 *evt, size_t elen)
+ {
+-	int n;
++	int n, tries = 8;
+ 
+-	n = mt6739_consys_stp_send(cs, cmd, clen);
++	n = mt6739_consys_stp_send(cs, STP_TYPE_WMT, cmd, clen);
+ 	if (n)
+ 		return n;
+-	n = mt6739_consys_wmt_recv(cs, WMT_TIMEOUT_MS);
+-	if (n < 0) {
+-		dev_err(cs->dev, "WMT %s: %d\n", what, n);
+-		return n;
+-	}
++	do {
++		n = mt6739_consys_wmt_recv(cs, WMT_TIMEOUT_MS);
++		if (n < 0) {
++			dev_err(cs->dev, "WMT %s: %d\n", what, n);
++			return n;
++		}
++		if (n >= 2 && cs->evt[1] != cmd[1])
++			dev_dbg(cs->dev, "WMT %s: skipping event %*ph\n", what, min(n, 32), cs->evt);
++	} while (n >= 2 && cs->evt[1] != cmd[1] && --tries);
+ 	if (evt && (n != elen || memcmp(cs->evt, evt, elen))) {
+ 		dev_err(cs->dev, "WMT %s: unexpected reply %*ph\n", what, min(n, 32), cs->evt);
+ 		return -EIO;
+@@ -343,7 +457,7 @@ static int mt6739_consys_wmt_read(struct mt6739_consys *cs, u32 addr, u32 *val)
+ 
+ 	put_unaligned_le32(addr, c + 8);
+ 	put_unaligned_le32(0xffffffff, c + 16);
+-	ret = mt6739_consys_stp_send(cs, c, sizeof(c));
++	ret = mt6739_consys_stp_send(cs, STP_TYPE_WMT, c, sizeof(c));
+ 	if (ret)
+ 		return ret;
+ 	ret = mt6739_consys_wmt_recv(cs, WMT_TIMEOUT_MS);
+@@ -488,6 +602,7 @@ static int mt6739_consys_wmt_init(struct mt6739_consys *cs)
+ 	cs->stp_full = false;
+ 	cs->txseq = 0;
+ 	cs->txack = 7;
++	cs->txacked = 7;
+ 	cs->rxseq = 0;
+ 
+ 	ret = mt6739_consys_wmt_read(cs, 0x80000008, &hw);
+@@ -534,7 +649,7 @@ static int mt6739_consys_wmt_init(struct mt6739_consys *cs)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = mt6739_consys_stp_send(cs, cal, sizeof(cal));
++	ret = mt6739_consys_stp_send(cs, STP_TYPE_WMT, cal, sizeof(cal));
+ 	if (ret)
+ 		return ret;
+ 	ret = mt6739_consys_wmt_recv(cs, 3000);
+@@ -549,6 +664,13 @@ static int mt6739_consys_wmt_init(struct mt6739_consys *cs)
+ 	return ret;
+ }
+ 
++/* For client drivers' probe: 0 once CONSYS has probed, else -EPROBE_DEFER. */
++int mt6739_consys_probed(void)
++{
++	return READ_ONCE(mt6739_consys) ? 0 : -EPROBE_DEFER;
++}
++EXPORT_SYMBOL_GPL(mt6739_consys_probed);
++
+ int mt6739_consys_get(void)
+ {
+ 	struct mt6739_consys *cs = READ_ONCE(mt6739_consys);
+@@ -588,6 +710,103 @@ void mt6739_consys_put(void)
+ }
+ EXPORT_SYMBOL_GPL(mt6739_consys_put);
+ 
++/* While Bluetooth is open: every packet from the chip is acked; type 0 goes to bt_recv. */
++static int mt6739_consys_bt_thread(void *data)
++{
++	struct mt6739_consys *cs = data;
++	unsigned int type;
++	bool fresh;
++	int ret;
++
++	while (!kthread_should_stop()) {
++		if (kthread_should_park())
++			kthread_parkme();
++		wait_event_interruptible_timeout(cs->rx_wait, !kfifo_is_empty(&cs->rx) ||
++						 kthread_should_stop() || kthread_should_park(), HZ);
++		cs->rxlen += kfifo_out(&cs->rx, cs->rxbuf + cs->rxlen, sizeof(cs->rxbuf) - cs->rxlen);
++		while ((ret = mt6739_consys_stp_pop(cs, &type, cs->bt_pkt, sizeof(cs->bt_pkt),
++						    &fresh)) >= 0) {
++			if (type == STP_TYPE_BT && fresh)
++				cs->bt_recv(cs->bt_priv, cs->bt_pkt, ret);
++			else if (type != STP_TYPE_BT)
++				dev_dbg(cs->dev, "STP type %u while Bluetooth is on: %*ph\n", type,
++					min(ret, 32), cs->bt_pkt);
++		}
++		if (ret != -EAGAIN)
++			dev_warn_ratelimited(cs->dev, "STP receive: %d\n", ret);
++	}
++	return 0;
++}
++
++static const u8 wmt_bt_on[] = { 0x01, 0x06, 0x02, 0x00, 0x00, 0x01 };
++static const u8 wmt_bt_off[] = { 0x01, 0x06, 0x02, 0x00, 0x00, 0x00 };
++static const u8 wmt_func_evt[] = { 0x02, 0x06, 0x01, 0x00, 0x00 };
++
++/*
++ * Bluetooth on: CONSYS up (if Wi-Fi has not done it), WMT FUNC_CTRL for BT, then HCI
++ * packets (H4: type byte first) travel as STP type 0 both ways.
++ */
++int mt6739_consys_bt_open(void (*recv)(void *priv, const u8 *data, size_t len), void *priv)
++{
++	struct mt6739_consys *cs = READ_ONCE(mt6739_consys);
++	struct task_struct *task;
++	int ret;
++
++	if (!cs)
++		return -EPROBE_DEFER;
++	ret = mt6739_consys_get();
++	if (ret)
++		return ret;
++
++	mutex_lock(&cs->lock);
++	ret = cs->bt_task ? -EBUSY : WMT_CMD(cs, "Bluetooth on", wmt_bt_on, wmt_func_evt);
++	if (!ret) {
++		cs->bt_recv = recv;
++		cs->bt_priv = priv;
++		task = kthread_run(mt6739_consys_bt_thread, cs, "mt6739-bt");
++		if (IS_ERR(task)) {
++			ret = PTR_ERR(task);
++			WMT_CMD(cs, "Bluetooth off", wmt_bt_off, wmt_func_evt);
++		} else {
++			cs->bt_task = task;
++		}
++	}
++	mutex_unlock(&cs->lock);
++	if (ret)
++		mt6739_consys_put();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt6739_consys_bt_open);
++
++void mt6739_consys_bt_close(void)
++{
++	struct mt6739_consys *cs = READ_ONCE(mt6739_consys);
++
++	if (!cs)
++		return;
++	mutex_lock(&cs->lock);
++	if (!cs->bt_task) {
++		mutex_unlock(&cs->lock);
++		return;
++	}
++	kthread_stop(cs->bt_task);
++	cs->bt_task = NULL;
++	WMT_CMD(cs, "Bluetooth off", wmt_bt_off, wmt_func_evt);
++	mutex_unlock(&cs->lock);
++	mt6739_consys_put();
++}
++EXPORT_SYMBOL_GPL(mt6739_consys_bt_close);
++
++int mt6739_consys_bt_send(const u8 *data, size_t len)
++{
++	struct mt6739_consys *cs = READ_ONCE(mt6739_consys);
++
++	if (!cs || !READ_ONCE(cs->bt_task))
++		return -ENODEV;
++	return mt6739_consys_stp_send(cs, STP_TYPE_BT, data, len);
++}
++EXPORT_SYMBOL_GPL(mt6739_consys_bt_send);
++
+ static ssize_t mt6739_consys_power_write(struct file *file, const char __user *buf,
+ 					 size_t len, loff_t *ppos)
+ {
+@@ -641,6 +860,8 @@ static ssize_t mt6739_consys_btif_read(struct file *file, char __user *buf,
+ 	unsigned int copied;
+ 	int ret;
+ 
++	if (READ_ONCE(cs->bt_task))
++		return -EBUSY;	/* the BT thread reads the fifo */
+ 	ret = kfifo_to_user(&cs->rx, buf, len, &copied);
+ 	return ret ?: copied;
+ }
+@@ -661,6 +882,89 @@ static void mt6739_consys_remove(struct platform_device *pdev)
+ 		mt6739_consys_power_off(cs);
+ }
+ 
++static const u8 wmt_sleep[] = { 0x01, 0x03, 0x01, 0x00, 0x01 };
++static const u8 wmt_sleep_evt[] = { 0x02, 0x03, 0x02, 0x00, 0x00, 0x01 };
++static const u8 wmt_wakeup_evt[] = { 0x02, 0x03, 0x02, 0x00, 0x00, 0x03 };
++
++/* As the vendor's hal_btif_raise_wak_sig(): low for longer than a 32 kHz period. */
++static void mt6739_consys_btif_wakeup(struct mt6739_consys *cs)
++{
++	writel(0, cs->btif + BTIF_WAK);
++	usleep_range(128, 160);
++	writel(BTIF_WAK_BIT, cs->btif + BTIF_WAK);
++}
++
++/*
++ * genpd powers the conn domain off in system suspend unless a device in it is on the wakeup
++ * path, and that loses the chip's firmware. Keep it up while anyone uses it: Bluetooth is
++ * what wakes the watch, through the BTIF interrupt.
++ *
++ * An awake CONSYS holds the SPM's CONN2AP wake source, which ends a suspend at once
++ * (measured), so it is put to sleep with the vendor's STP-PSM commands: WMT sleep here, and
++ * BTIF_WAK to wake it on resume. The Bluetooth thread is parked meanwhile: the WMT exchange
++ * reads the same receive buffer.
++ *
++ * These are the late/early callbacks: the Wi-Fi driver talks to its firmware in its wiphy
++ * suspend and resume (disconnect, scan abort), which have no ordering against this device;
++ * Wi-Fi commands on resume while CONSYS still slept hung the watch (measured). The phases
++ * are global barriers.
++ */
++static int mt6739_consys_suspend(struct device *dev)
++{
++	struct mt6739_consys *cs = dev_get_drvdata(dev);
++	int ret = 0;
++
++	mutex_lock(&cs->lock);
++	if (cs->users) {
++		if (cs->bt_task)
++			kthread_park(cs->bt_task);
++		ret = WMT_CMD(cs, "sleep", wmt_sleep, wmt_sleep_evt);
++		if (ret) {
++			if (cs->bt_task)
++				kthread_unpark(cs->bt_task);
++			goto out;
++		}
++		cs->asleep = true;
++		device_set_wakeup_path(dev);
++		if (device_may_wakeup(dev))
++			cs->irq_wake = !enable_irq_wake(cs->irq);
++	}
++out:
++	mutex_unlock(&cs->lock);
++	return ret;
++}
++
++static int mt6739_consys_resume(struct device *dev)
++{
++	struct mt6739_consys *cs = dev_get_drvdata(dev);
++	int ret = 0;
++
++	if (cs->irq_wake) {
++		disable_irq_wake(cs->irq);
++		cs->irq_wake = false;
++	}
++	mutex_lock(&cs->lock);
++	if (cs->asleep) {
++		mt6739_consys_btif_wakeup(cs);
++		ret = mt6739_consys_wmt_recv(cs, WMT_TIMEOUT_MS);
++		if (ret >= 0 && (ret != sizeof(wmt_wakeup_evt) ||
++				 memcmp(cs->evt, wmt_wakeup_evt, ret)))
++			dev_err(cs->dev, "WMT wakeup: unexpected reply %*ph\n", min(ret, 32), cs->evt);
++		else if (ret < 0)
++			dev_err(cs->dev, "WMT wakeup: %d\n", ret);
++		ret = 0;
++		cs->asleep = false;
++		if (cs->bt_task)
++			kthread_unpark(cs->bt_task);
++	}
++	mutex_unlock(&cs->lock);
++	return ret;
++}
++
++static const struct dev_pm_ops mt6739_consys_pm = {
++	LATE_SYSTEM_SLEEP_PM_OPS(mt6739_consys_suspend, mt6739_consys_resume)
++};
++
+ static int mt6739_consys_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -676,6 +980,8 @@ static int mt6739_consys_probe(struct platform_device *pdev)
+ 	INIT_KFIFO(cs->rx);
+ 	spin_lock_init(&cs->rx_lock);
+ 	init_waitqueue_head(&cs->rx_wait);
++	init_waitqueue_head(&cs->tx_wait);
++	mutex_init(&cs->tx_lock);
+ 	mutex_init(&cs->lock);
+ 	platform_set_drvdata(pdev, cs);
+ 
+@@ -691,6 +997,14 @@ static int mt6739_consys_probe(struct platform_device *pdev)
+ 	ret = devm_request_irq(dev, irq, mt6739_consys_btif_irq, 0, "mt6739-btif", cs);
+ 	if (ret)
+ 		return ret;
++	cs->irq = irq;
++	/*
++	 * Capable, but off by default: with the BTIF interrupt armed as a wake source (and deep
++	 * idle off), 3 test runs ended in a reset within a minute of a resume; off, 20 of 20 sleeps
++	 * and the 40 s after each were clean (measured). CONSYS still wakes the SPM through
++	 * CONN2AP either way.
++	 */
++	device_set_wakeup_capable(dev, true);
+ 
+ 	cs->base = devm_platform_ioremap_resource_byname(pdev, "conn");
+ 	if (IS_ERR(cs->base))
+@@ -756,6 +1070,8 @@ static struct platform_driver mt6739_consys_driver = {
+ 	.remove = mt6739_consys_remove,
+ 	.driver = {
+ 		.name = "mt6739-consys",
++		.suppress_bind_attrs = true,	/* Wi-Fi and BT hold it */
++		.pm = pm_sleep_ptr(&mt6739_consys_pm),
+ 		.of_match_table = mt6739_consys_of_match,
+ 	},
+ };
+diff --git a/include/linux/soc/mediatek/mt6739-consys.h b/include/linux/soc/mediatek/mt6739-consys.h
+index 85771d6dc..0aafb989e 100644
+--- a/include/linux/soc/mediatek/mt6739-consys.h
++++ b/include/linux/soc/mediatek/mt6739-consys.h
+@@ -2,7 +2,15 @@
+ #ifndef __SOC_MEDIATEK_MT6739_CONSYS_H
+ #define __SOC_MEDIATEK_MT6739_CONSYS_H
+ 
++#include <linux/types.h>
++
++int mt6739_consys_probed(void);
+ int mt6739_consys_get(void);
+ void mt6739_consys_put(void);
+ 
++/* Bluetooth HCI over STP (H4 framing, type byte first); recv runs in a kthread. */
++int mt6739_consys_bt_open(void (*recv)(void *priv, const u8 *data, size_t len), void *priv);
++void mt6739_consys_bt_close(void);
++int mt6739_consys_bt_send(const u8 *data, size_t len);
++
+ #endif

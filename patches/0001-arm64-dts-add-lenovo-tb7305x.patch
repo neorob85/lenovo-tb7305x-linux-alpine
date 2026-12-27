@@ -1,0 +1,503 @@
+arm64: dts: mediatek: add Lenovo Tab M7 (TB-7305X)
+
+---
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+index 10f7d38d5..a0681446c 100644
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -192,3 +192,5 @@ DTC_FLAGS_mt7988a-bananapi-bpi-r4-pro-8x := -@
+ DTC_FLAGS_mt8395-radxa-nio-12l := -@
+ DTC_FLAGS_mt6739-agm-m7 := -@
+ DTC_FLAGS_mt6739-agm-m7-android := -@
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6739-lenovo-tb7305x.dtb
++DTC_FLAGS_mt6739-lenovo-tb7305x := -@
+diff --git a/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
+new file mode 100644
+index 000000000..e4f570656
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
+@@ -0,0 +1,484 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++/*
++ * Lenovo Tab M7 TB-7305X (board mt8765_GO, MT8765WB = MT6739 + MT6357).
++ *
++ * Based on the AGM M7 tree by itsvic-dev and the Rufus Cuff tree by eabeukes. Board data
++ * comes from the stock DTB + DTBO and from the running stock kernel's log.
++ *
++ * Tested on the tablet: display, touch, keys, eMMC, USB gadget, Wi-Fi scan, charger.
++ */
++
++/dts-v1/;
++
++#include "mt6739.dtsi"
++#include "mt6357.dtsi"
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/iio/adc/mediatek,mt6357-auxadc.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++
++/ {
++	model = "Lenovo Tab M7 (TB-7305X)";
++	compatible = "lenovo,tb-7305x", "mediatek,mt6739";
++
++	/*
++	 * LK fills /chosen. Keep it as in the stock DTB: properties only, no subnodes, and no
++	 * /aliases node (on another MT6739 LK did not start the kernel otherwise).
++	 */
++	chosen {
++		bootargs = "";
++	};
++
++	/* LK looks up "/memory" by exact path and rewrites it (1 GiB here). */
++	memory {
++		device_type = "memory";
++		reg = <0 0x40000000 0 0x20000000>;
++	};
++
++	/*
++	 * Capacity curve: stock battery0 profile at 25 C, 100 % = 4.20 V. The stock limit is
++	 * 4.40 V; 4.20 V is kinder to a tablet that is always plugged in.
++	 */
++	battery: battery {
++		compatible = "simple-battery";
++		device-chemistry = "lithium-ion";
++		voltage-min-design-microvolt = <3400000>;
++		voltage-max-design-microvolt = <4400000>;
++		charge-full-design-microamp-hours = <2951000>;
++		constant-charge-voltage-max-microvolt = <4200000>;
++		constant-charge-current-max-microamp = <1500000>;
++		precharge-current-microamp = <180000>;
++		charge-term-current-microamp = <180000>;
++		ocv-capacity-celsius = <25>;
++		ocv-capacity-table-0 = <4200000 100>, <4153900 95>, <4109300 90>,
++				       <4066700 85>, <4023500 80>, <3987000 75>,
++				       <3955400 70>, <3914100 65>, <3873800 60>,
++				       <3848100 55>, <3828600 50>, <3812000 45>,
++				       <3798300 40>, <3786800 35>, <3775100 30>,
++				       <3760000 25>, <3743700 20>, <3724800 15>,
++				       <3698500 10>, <3688400 5>, <3622000 0>;
++	};
++
++	/*
++	 * JD9364 panel, 600x1024, DSI video mode, set up by LK. The framebuffer address is
++	 * read from LK's tag at boot (0x777b0000 + 0x850000 in a normal Android boot). There is
++	 * no reservation here on purpose: LK reserves the area itself and does not start the
++	 * kernel if the DT already does.
++	 */
++	scanout@1400b000 {
++		compatible = "lenovo,tb7305x-lk-scanout";
++		reg = <0 0x1400b000 0 0x1000>, <0 0x1400a000 0 0x1000>;
++		width = <600>;
++		height = <1024>;
++		stride = <2432>;
++	};
++
++	/*
++	 * Stock led@6: led_mode 5 (display PWM), divider 2: 26 MHz / 3 / 1024 = 8.46 kHz.
++	 * At full brightness the tablet uses more than a PC's USB port provides.
++	 */
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		pwms = <&disp_pwm 0 118154>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&backlight_pins>;
++		brightness-levels = <0 255>;
++		num-interpolated-steps = <255>;
++		default-brightness-level = <120>;
++	};
++
++	/* Stock "extamp" pins: GPIO 24 high = speaker amplifier on. */
++	speaker_amp: audio-amplifier {
++		compatible = "simple-audio-amplifier";
++		enable-gpios = <&pinctrl 24 GPIO_ACTIVE_HIGH>;
++		sound-name-prefix = "Speaker Amp";
++	};
++
++	sound {
++		compatible = "mediatek,mt6739-mt6357-sound";
++		model = "Lenovo TB-7305X";
++		pinctrl-names = "default";
++		pinctrl-0 = <&aud_pins>;
++		mediatek,platform = <&afe>;
++		aux-devs = <&speaker_amp>;
++		audio-routing = "Speaker Amp INL", "Line out",
++				"Speaker", "Speaker Amp OUTL",
++				"AIN0", "Main Mic";
++
++		adda-dai-link {
++			link-name = "ADDA_BE";
++
++			codec {
++				sound-dai = <&mt6357_codec>;
++			};
++		};
++	};
++
++	/* HCI over the CONSYS link (drivers/bluetooth/btmt6739.c). */
++	bluetooth {
++		compatible = "rufus,mt6739-bluetooth";
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* Same pstore area as stock: 0x44410000 + 0xe0000. */
++		ramoops@44410000 {
++			compatible = "ramoops";
++			reg = <0 0x44410000 0 0x4f000>;
++			record-size = <0x1000>;
++			console-size = <0x40000>;
++		};
++
++		/* Used by earlycon=pstoreram; Android shows it as console-ramoops. */
++		console-ramoops@4445f000 {
++			reg = <0 0x4445f000 0 0x40000>;
++			no-map;
++		};
++
++		stock-console2-ftrace-pmsg@4449f000 {
++			reg = <0 0x4449f000 0 0x51000>;
++			no-map;
++		};
++
++		connsys_mem: connsys-memory {
++			no-map;
++			size = <0 0x200000>;
++			alignment = <0 0x200000>;
++			alloc-ranges = <0 0x40000000 0 0x38000000>;
++		};
++	};
++
++	/*
++	 * LK applies the stock DTBO to this tree and stops if a label is missing. These empty
++	 * nodes are its targets: all the labels in the stock DTBO's __fixups__. Do not use
++	 * these labels on real nodes. Needs dtc -@.
++	 */
++	lk-odm-overlay-sink {
++		chosen: chosen {
++		};
++
++		odm: odm {
++		};
++
++		pio: pio {
++		};
++
++		gyro: gyro {
++		};
++
++		accdet: accdet {
++		};
++
++		consys: consys {
++		};
++
++		i2c2: i2c2 {
++		};
++
++		irtx_pwm: irtx-pwm {
++		};
++
++		apuart0: apuart0 {
++		};
++
++		touch: touch {
++		};
++
++		nfc: nfc {
++		};
++
++		irq_nfc: irq-nfc {
++		};
++
++		kd_camera_hw1: kd-camera-hw1 {
++		};
++
++		audgpio: audgpio {
++		};
++
++		i2c0: i2c0 {
++		};
++
++		i2c1: i2c1 {
++		};
++
++		bat_gm30: bat-gm30 {
++		};
++
++		auxadc: auxadc {
++		};
++
++		pmic_clock_buffer_ctrl: pmic-clock-buffer-ctrl {
++		};
++
++		i2c3: i2c3 {
++		};
++
++		i2c4: i2c4 {
++		};
++
++		i2c5: i2c5 {
++		};
++
++		gpio_usage_mapping: gpio-usage-mapping {
++		};
++
++		mrdump_ext_rst: mrdump-ext-rst {
++		};
++
++		msdc1_ins: msdc1-ins {
++		};
++
++		otg_iddig: otg-iddig {
++		};
++
++		chr_stat: chr-stat {
++		};
++
++		swtp: swtp {
++		};
++
++		main_pmic: main-pmic {
++		};
++
++		md1_sim1_hot_plug_eint: md1-sim1-hot-plug-eint {
++		};
++
++		mt_pmic_vcama_ldo_reg: mt-pmic-vcama-ldo-reg {
++		};
++
++		mt_pmic_vsim1_ldo_reg: mt-pmic-vsim1-ldo-reg {
++		};
++
++		mt_pmic_vsim2_ldo_reg: mt-pmic-vsim2-ldo-reg {
++		};
++
++		mt_pmic_vcamd_ldo_reg: mt-pmic-vcamd-ldo-reg {
++		};
++
++		mt_pmic_vcamio_ldo_reg: mt-pmic-vcamio-ldo-reg {
++		};
++
++		mt_pmic_vldo28_ldo_reg: mt-pmic-vldo28-ldo-reg {
++		};
++
++		keypad: keypad {
++		};
++	};
++};
++
++&afe {
++	status = "okay";
++};
++
++&ap_i2c0 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/* Stock log: fts_ts at 0x38, chip ID 0x5422; stock limits it to 5 fingers. */
++	touchscreen@38 {
++		compatible = "focaltech,ft5452";
++		reg = <0x38>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&touch_pins>;
++		interrupts-extended = <&pinctrl 6 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&pinctrl 119 GPIO_ACTIVE_LOW>;
++		vcc-supply = <&mt6357_vldo28_reg>;
++		touchscreen-size-x = <600>;
++		touchscreen-size-y = <1024>;
++	};
++};
++
++&ap_i2c1 {
++	clock-frequency = <100000>;
++	status = "okay";
++
++	/* MC34xx accelerometer at 0x4c and SX9310 at 0x28: not described yet. */
++	charger@6b {
++		compatible = "ti,bq25601";
++		reg = <0x6b>;
++		monitored-battery = <&battery>;
++		input-voltage-limit-microvolt = <4600000>;
++		input-current-limit-microamp = <500000>;
++	};
++};
++
++&connsys {
++	memory-region = <&connsys_mem>;
++	vcn18-supply = <&mt6357_vcn18_reg>;
++	vcn28-supply = <&mt6357_vcn28_reg>;
++	vcn33-bt-supply = <&mt6357_vcn33_bt_reg>;
++	vcn33-wifi-supply = <&mt6357_vcn33_wifi_reg>;
++	status = "okay";
++};
++
++&connsys_wifi {
++	status = "okay";
++};
++
++/*
++ * No proc-supply on the CPUs yet: cpufreq stays off and the cores run at LK's speed until
++ * this board's DVFS voltages are known.
++ */
++
++&disp_pwm {
++	status = "okay";
++};
++
++/* Stock kpd-hw-init-map: volume up at index 36, volume down at 37 (9 per row). */
++&keyboard {
++	keypad,num-rows = <8>;
++	keypad,num-columns = <9>;
++	linux,keymap = <MATRIX_KEY(4, 0, KEY_VOLUMEUP)
++			MATRIX_KEY(4, 1, KEY_VOLUMEDOWN)>;
++	status = "okay";
++};
++
++&mmc0 {
++	pinctrl-names = "default", "state_uhs";
++	pinctrl-0 = <&mmc0_pins>;
++	pinctrl-1 = <&mmc0_pins>;
++	bus-width = <8>;
++	max-frequency = <200000000>;
++	vmmc-supply = <&mt6357_vemc_reg>;
++	cap-mmc-highspeed;
++	mmc-hs200-1_8v;
++	non-removable;
++	no-sd;
++	no-sdio;
++	status = "okay";
++};
++
++&mt6357_pmic {
++	interrupts-extended = <&pinctrl 182 IRQ_TYPE_LEVEL_HIGH>;
++	interrupt-controller;
++	#interrupt-cells = <2>;
++
++	keys {
++		/* Same as stock on MT6357: long press of the power key resets. */
++		mediatek,long-press-mode = <1>;
++		power-off-time-sec = <0>;
++
++		/delete-node/ key-home;
++	};
++
++	mt6357_codec: audio-codec {
++		compatible = "mediatek,mt6357-sound";
++		vaud28-supply = <&mt6357_vaud28_reg>;
++		#sound-dai-cells = <0>;
++	};
++
++	power-controller {
++		compatible = "mediatek,mt6357-pwrc";
++	};
++
++	/* Fuel gauge and cable detection only: the BQ25601 does the charging. */
++	pmic_charger: charger {
++		compatible = "mediatek,mt6357-charger";
++		io-channels = <&pmic_adc MT6357_AUXADC_BATADC>,
++			      <&pmic_adc MT6357_AUXADC_BAT_TEMP>;
++		io-channel-names = "vbat", "temp";
++		monitored-battery = <&battery>;
++	};
++};
++
++&mt6357_rtc {
++	mode-recovery = <0x10>;
++	mode-bootloader = <0x2000>;
++};
++
++&mt6357_vdram_reg {
++	regulator-always-on;
++};
++
++&mt6357_vio28_reg {
++	regulator-always-on;
++};
++
++&mt6357_vldo28_reg {
++	regulator-always-on;
++};
++
++&mt6357_vusb33_reg {
++	regulator-always-on;
++};
++
++&mt6357_vxo22_reg {
++	regulator-always-on;
++};
++
++&pinctrl {
++	aud_pins: aud-pins {
++		pins {
++			pinmux = <PINMUX_GPIO62__FUNC_AUD_SYNC_MOSI>,
++				 <PINMUX_GPIO63__FUNC_AUD_DAT_MOSI0>,
++				 <PINMUX_GPIO64__FUNC_AUD_DAT_MOSI1>,
++				 <PINMUX_GPIO65__FUNC_AUD_CLK_MOSI>,
++				 <PINMUX_GPIO66__FUNC_AUD_SYNC_MISO>,
++				 <PINMUX_GPIO67__FUNC_AUD_DAT_MISO0>,
++				 <PINMUX_GPIO68__FUNC_AUD_DAT_MISO1>,
++				 <PINMUX_GPIO69__FUNC_AUD_CLK_MISO>;
++		};
++	};
++
++	backlight_pins: backlight-pins {
++		pins {
++			pinmux = <PINMUX_GPIO85__FUNC_DISP_PWM>;
++		};
++	};
++
++	/* MSDC0 pins are fixed by the SoC. */
++	mmc0_pins: mmc0-pins {
++		pins-cmd-dat {
++			pinmux = <PINMUX_GPIO38__FUNC_MSDC0_CMD>,
++				 <PINMUX_GPIO41__FUNC_MSDC0_DAT0>,
++				 <PINMUX_GPIO42__FUNC_MSDC0_DAT1>,
++				 <PINMUX_GPIO43__FUNC_MSDC0_DAT2>,
++				 <PINMUX_GPIO44__FUNC_MSDC0_DAT3>,
++				 <PINMUX_GPIO45__FUNC_MSDC0_DAT4>,
++				 <PINMUX_GPIO46__FUNC_MSDC0_DAT5>,
++				 <PINMUX_GPIO47__FUNC_MSDC0_DAT6>,
++				 <PINMUX_GPIO48__FUNC_MSDC0_DAT7>;
++			input-enable;
++			drive-strength = <4>;
++			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
++		};
++
++		pins-clk-dsl {
++			pinmux = <PINMUX_GPIO40__FUNC_MSDC0_CLK>,
++				 <PINMUX_GPIO39__FUNC_MSDC0_DSL>;
++			drive-strength = <4>;
++			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
++		};
++
++		pins-rst {
++			pinmux = <PINMUX_GPIO49__FUNC_MSDC0_RSTB>;
++			drive-strength = <4>;
++		};
++	};
++
++	touch_pins: touch-pins {
++		pins-int {
++			pinmux = <PINMUX_GPIO6__FUNC_GPIO6>;
++			input-enable;
++			bias-disable;
++		};
++	};
++};
++
++&u2phy {
++	status = "okay";
++};
++
++&usb {
++	dr_mode = "peripheral";
++	status = "okay";
++};
++
++&watchdog {
++	mediatek,lk-normal-restart;
++};

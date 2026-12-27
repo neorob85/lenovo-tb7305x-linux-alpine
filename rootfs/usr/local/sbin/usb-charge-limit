@@ -1,0 +1,10 @@
+#!/bin/sh
+# Input current limit: 500 mA when the cable is in a PC, 1.1 A (as in Android) with a charger.
+# If the charger cannot supply it, the BQ25601 lowers the current by itself (4.6 V threshold).
+L=/sys/class/power_supply/bq256xx-charger/input_current_limit
+while :; do
+	v=1100000
+	grep -qx configured /sys/class/udc/*/state 2>/dev/null && v=500000
+	[ "$(cat $L 2>/dev/null)" = $v ] || echo $v > $L 2>/dev/null
+	sleep 10
+done

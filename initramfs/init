@@ -1,0 +1,53 @@
+#!/bin/busybox sh
+# Initramfs for the TB-7305X. Does not write to the eMMC.
+# 1. turn on Wi-Fi (firmware and calibration are in here)
+# 2. if there is a file system labelled "alpine", switch to it
+# 3. otherwise rescue mode: root shell on USB serial, network 172.16.42.1;
+#    "touch /tmp/boot-ram" switches to a system copied to /r (scripts/boot-from-ram.sh)
+/bin/busybox --install -s /bin
+export PATH=/bin HOME=/ TERM=linux
+mkdir -p /proc /sys /dev /tmp /r /root
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+log() { echo "tb-init: $*" > /dev/kmsg; }
+
+log "started, kernel $(uname -r)"
+echo 1 > /sys/module/mt6739_wlan/parameters/wlan_on 2>/dev/null || log "Wi-Fi did not start"
+
+switch() { # directory, name
+	log "switching to Alpine from $2"
+	mkdir -p "$1/proc" "$1/sys" "$1/dev"
+	umount /dev/pts
+	mount --move /proc "$1/proc"; mount --move /sys "$1/sys"; mount --move /dev "$1/dev"
+	exec switch_root "$1" /sbin/init
+}
+
+i=0
+while [ $i -lt 20 ]; do
+	D=$(findfs LABEL=alpine 2>/dev/null) && break
+	[ -e /sys/block/mmcblk0 ] && [ $i -ge 4 ] && break
+	sleep 0.5; i=$((i + 1))
+done
+if [ -n "$D" ]; then
+	mount -t ext4 -o noatime "$D" /r && [ -x /r/sbin/init ] && switch /r "$D"
+	log "$D is not bootable"; umount /r 2>/dev/null
+fi
+
+log "RESCUE: no system installed. USB serial or network 172.16.42.1"
+printf '\n\n  TB-7305X - rescue mode\n  Connect the USB cable to a PC\n\n' > /dev/tty0
+ifconfig lo 127.0.0.1 up
+ifconfig usb0 172.16.42.1 netmask 255.255.255.0 up
+( while :; do
+	[ -c /dev/ttyGS0 ] && setsid sh -c 'exec sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1'
+	sleep 1
+done ) &
+S=$!
+while :; do
+	if [ -e /tmp/boot-ram ] && [ -x /r/sbin/init ]; then
+		kill $S; killall sh 2>/dev/null; sleep 1
+		switch /r RAM
+	fi
+	sleep 1
+done
