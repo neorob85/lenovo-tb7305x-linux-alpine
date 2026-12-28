@@ -27,7 +27,7 @@ There is no desktop.
 | Clock | ✅ |
 | Sound | ✅ built-in speaker, clean at low volume; full volume and microphone not tested |
 | Bluetooth | ✅ scan, pairing and data transfer tested with a PC. Keyboards, mice and remotes: enabled, not tested. Audio: not set up |
-| Power off | ❓ there is a driver, not tested |
+| Power off | ✅ |
 | GPU, video decoder | ❌ software rendering only |
 | CPU frequency | ✅ 299 to 1274 MHz, stock voltages, `schedutil` |
 | CPU temperature | ✅ slows down at 80 °C, turns off at 110 °C (neither reached in the tests) |
