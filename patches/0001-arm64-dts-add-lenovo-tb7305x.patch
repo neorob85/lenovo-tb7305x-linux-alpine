@@ -13,10 +13,10 @@ index 10f7d38d5..a0681446c 100644
 +DTC_FLAGS_mt6739-lenovo-tb7305x := -@
 diff --git a/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
 new file mode 100644
-index 000000000..f65e17cff
+index 000000000..fd17dc21f
 --- /dev/null
 +++ b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,566 @@
 +// SPDX-License-Identifier: GPL-2.0-only OR MIT
 +/*
 + * Lenovo Tab M7 TB-7305X (board mt8765_GO, MT8765WB = MT6739 + MT6357).
@@ -575,6 +575,8 @@ index 000000000..f65e17cff
 +
 +&usb {
 +	dr_mode = "peripheral";
++	/* tells when the cable is plugged in or removed */
++	power-supplies = <&pmic_charger>;
 +	status = "okay";
 +};
 +

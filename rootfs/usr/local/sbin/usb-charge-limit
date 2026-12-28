@@ -1,10 +1,28 @@
 #!/bin/sh
 # Input current limit: 500 mA when the cable is in a PC, 1.1 A (as in Android) with a charger.
 # If the charger cannot supply it, the BQ25601 lowers the current by itself (4.6 V threshold).
-L=/sys/class/power_supply/bq256xx-charger/input_current_limit
+#
+# The USB state alone is not enough: a running PC also makes the Frame counter advance. Once a PC
+# is seen it is remembered until the cable is removed: when the PC sleeps the counter stops, but
+# the current must stay low.
+P=/sys/class/power_supply
+L=$P/bq256xx-charger/input_current_limit
+R=$(ls /sys/kernel/debug/usb/musb-hdrc*/regdump 2>/dev/null | head -n 1)
+
+frame() { grep '^Frame ' "$R" 2>/dev/null; }
+pc_running() {
+	grep -qx configured /sys/class/udc/*/state 2>/dev/null || return 1
+	a=$(frame); [ -n "$a" ] || return 0   # counter not readable: the low limit is safer
+	for i in 1 2 3; do sleep 0.1; [ "$(frame)" = "$a" ] || return 0; done
+	return 1
+}
+
+pc=0
 while :; do
-	v=1100000
-	grep -qx configured /sys/class/udc/*/state 2>/dev/null && v=500000
-	[ "$(cat $L 2>/dev/null)" = $v ] || echo $v > $L 2>/dev/null
-	sleep 10
-done
+	cable=1; read -r cable < $P/mt6357-charger/online
+	if [ "$cable" = 0 ]; then pc=0; elif [ $pc = 0 ] && pc_running; then pc=1; fi
+	v=1100000; [ $pc = 1 ] && v=500000
+	now=; read -r now < $L
+	[ "$now" = $v ] || echo $v > $L
+	sleep 2
+done 2>/dev/null

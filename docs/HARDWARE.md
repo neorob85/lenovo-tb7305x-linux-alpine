@@ -71,4 +71,4 @@ speaker-test -D hw:0,0 -c 2 -r 48000 -F S16_LE -t sine -l 1
 - About 40 s after boot the Wi-Fi driver logs one kernel warning in `wlanPktStatusDebugDumpInfo`.
   It is a debug print; the system goes on.
 - At full brightness the tablet uses more than a PC's USB port gives (500 mA) and the battery
-  slowly discharges.
+  slowly discharges. With a wall charger (1.1 A) it charges.

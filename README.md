@@ -22,12 +22,12 @@ There is no desktop.
 | Touch, volume and power keys | ✅ |
 | eMMC (HS200) | ✅ |
 | Wi-Fi | ✅ with the firmware from your own tablet |
-| USB to a PC | ✅ serial + network |
-| Charging from a PC, battery level | ✅ limited to 4.20 V |
+| USB to a PC | ✅ serial + network, also when plugged in after boot |
+| Charging, battery level | ✅ up to 4.20 V; 500 mA from a PC, 1.1 A from a wall charger |
 | Clock | ✅ |
 | Sound | ✅ built-in speaker, clean at low volume; full volume and microphone not tested |
 | Bluetooth | ✅ scan, pairing and data transfer tested with a PC. Keyboards, mice and remotes: enabled, not tested. Audio: not set up |
-| Wall charger, power off | ❓ there is a driver, not tested |
+| Power off | ❓ there is a driver, not tested |
 | GPU, video decoder | ❌ software rendering only |
 | CPU frequency | ✅ 299 to 1274 MHz, stock voltages, `schedutil` |
 | CPU temperature | ✅ slows down at 80 °C, turns off at 110 °C (neither reached in the tests) |
