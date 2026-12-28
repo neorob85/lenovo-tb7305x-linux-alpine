@@ -24,6 +24,9 @@ printf '%s\n' "https://dl-cdn.alpinelinux.org/alpine/$ALPINE/main" "https://dl-c
 
 echo tb7305x > "$R/etc/hostname"
 printf '127.0.0.1\tlocalhost tb7305x\n' > "$R/etc/hosts"
+# Bluetooth name (by default BlueZ calls itself "BlueZ <version>")
+sed -i 's/^#Name = BlueZ$/Name = tb7305x/' "$R/etc/bluetooth/main.conf"
+grep -qx 'Name = tb7305x' "$R/etc/bluetooth/main.conf" || die "cannot set the Bluetooth name in main.conf"
 [ -e "$R/usr/share/zoneinfo/$TIMEZONE" ] || die "unknown time zone: $TIMEZONE"
 ln -sf "/usr/share/zoneinfo/$TIMEZONE" "$R/etc/localtime"; echo "$TIMEZONE" > "$R/etc/timezone"
 cp -r "$ROOT"/rootfs/. "$R/"
