@@ -52,7 +52,11 @@
   highest temperature was 72 °C, out of a wall mount.
 - Temperature in 1/1000 °C: `cat /sys/class/thermal/thermal_zone0/temp`.
 
-## Speaker (not listened to yet)
+## Speaker
+
+Works: notes played from -30 to -14 dBFS with these mixer settings sound clean. Full volume is not
+tested. The mixer is not set at boot, so run the `amixer` lines first; `speaker-test` is louder than
+those notes.
 
 ```
 amixer cset name='ADDA_DL_CH1 DL1_CH1' 1

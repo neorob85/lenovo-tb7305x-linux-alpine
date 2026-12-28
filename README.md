@@ -25,7 +25,7 @@ There is no desktop.
 | USB to a PC | ✅ serial + network |
 | Charging from a PC, battery level | ✅ limited to 4.20 V |
 | Clock | ✅ |
-| Sound | ⚠️ the output opens, never listened to |
+| Sound | ✅ built-in speaker, clean at low volume; full volume and microphone not tested |
 | Bluetooth | ✅ scan, pairing and data transfer tested with a PC. Keyboards, mice and remotes: enabled, not tested. Audio: not set up |
 | Wall charger, power off | ❓ there is a driver, not tested |
 | GPU, video decoder | ❌ software rendering only |
