@@ -1,0 +1,1145 @@
+media: mediatek: add the cameras of the TB-7305X
+
+Two GC2375H, raw Bayer 1600x1200 10 bit through SENINF and CAMSV, one at a time. The two sensors
+have the same I2C address and share clock and supplies, so one driver handles the whole path.
+It powers the ISP by itself, because the power domain driver does not describe it.
+
+---
+diff --git a/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
+index fd17dc21f..1753f81fc 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
+@@ -138,6 +138,40 @@ soc_thermal: thermal@1100b000 {
+ 		};
+ 	};
+ 
++	/*
++	 * Two GC2375H, rear on CSI1 and front on CSI0, both at 0x17 on I2C2: only the one that
++	 * is on answers. Clock and supplies are shared too.
++	 */
++	soc {
++		camera@15000000 {
++			compatible = "lenovo,tb7305x-camera";
++			reg = <0 0x15000000 0 0x1000>,
++			      <0 0x15001000 0 0x1000>,
++			      <0 0x15008000 0 0x1000>,
++			      <0 0x15009000 0 0x1000>,
++			      <0 0x11c10000 0 0x20000>,
++			      <0 0x14000000 0 0x1000>;
++			reg-names = "imgsys", "larb", "seninf", "camsv", "csi", "smi";
++			interrupts = <GIC_SPI 220 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&topckgen CLK_TOP_CAMTG_SEL>, <&topckgen CLK_TOP_SCAM_SEL>;
++			clock-names = "mclk", "scam";
++			assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
++			assigned-clock-parents = <&clk26m>;
++			mediatek,scpsys = <&scpsys>;
++			i2c-bus = <&ap_i2c2>;
++			vcamio-supply = <&mt6357_vcamio_reg>;
++			vcamd-supply = <&mt6357_vcamd_reg>;
++			vcama-supply = <&mt6357_vcama_reg>;
++			pinctrl-names = "default", "active";
++			pinctrl-0 = <&cam_mclk_off_pins>;
++			pinctrl-1 = <&cam_mclk_on_pins>;
++			rear-reset-gpios = <&pinctrl 22 GPIO_ACTIVE_LOW>;
++			rear-powerdown-gpios = <&pinctrl 23 GPIO_ACTIVE_HIGH>;
++			front-reset-gpios = <&pinctrl 29 GPIO_ACTIVE_LOW>;
++			front-powerdown-gpios = <&pinctrl 30 GPIO_ACTIVE_HIGH>;
++		};
++	};
++
+ 	/* Stock targets 85 C and resets the board at 117 C. */
+ 	thermal-zones {
+ 		cpu-thermal {
+@@ -491,6 +525,12 @@ &mt6357_vxo22_reg {
+ 	regulator-always-on;
+ };
+ 
++/* Only for the cameras. The bootloader sets the pins. */
++&ap_i2c2 {
++	clock-frequency = <400000>;
++	status = "okay";
++};
++
+ &pinctrl {
+ 	aud_pins: aud-pins {
+ 		pins {
+@@ -511,6 +551,19 @@ pins {
+ 		};
+ 	};
+ 
++	cam_mclk_off_pins: cam-mclk-off-pins {
++		pins {
++			pinmux = <PINMUX_GPIO126__FUNC_GPIO126>;
++			output-low;
++		};
++	};
++
++	cam_mclk_on_pins: cam-mclk-on-pins {
++		pins {
++			pinmux = <PINMUX_GPIO126__FUNC_CMMCLK0>;
++		};
++	};
++
+ 	/* MSDC0 pins are fixed by the SoC. */
+ 	mmc0_pins: mmc0-pins {
+ 		pins-cmd-dat {
+diff --git a/arch/arm64/boot/dts/mediatek/mt6739.dtsi b/arch/arm64/boot/dts/mediatek/mt6739.dtsi
+index 462dae583..fb27f4878 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6739.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6739.dtsi
+@@ -378,6 +378,20 @@ ap_i2c1: i2c@11008000 {
+ 			status = "disabled";
+ 		};
+ 
++		ap_i2c2: i2c@11009000 {
++			compatible = "mediatek,mt6739-i2c";
++			reg = <0 0x11009000 0 0x1000>,
++			      <0 0x11000200 0 0x80>;
++			interrupts = <GIC_SPI 86 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg_ao CLK_INFRA_I2C2>,
++				 <&infracfg_ao CLK_INFRA_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		disp_pwm: pwm@1100e000 {
+ 			compatible = "mediatek,mt6739-disp-pwm",
+ 				     "mediatek,mt8183-disp-pwm";
+diff --git a/drivers/media/platform/mediatek/Kconfig b/drivers/media/platform/mediatek/Kconfig
+index 84104e2cd..05e205dfd 100644
+--- a/drivers/media/platform/mediatek/Kconfig
++++ b/drivers/media/platform/mediatek/Kconfig
+@@ -7,3 +7,4 @@ source "drivers/media/platform/mediatek/mdp/Kconfig"
+ source "drivers/media/platform/mediatek/vcodec/Kconfig"
+ source "drivers/media/platform/mediatek/vpu/Kconfig"
+ source "drivers/media/platform/mediatek/mdp3/Kconfig"
++source "drivers/media/platform/mediatek/tb7305x-cam/Kconfig"
+diff --git a/drivers/media/platform/mediatek/Makefile b/drivers/media/platform/mediatek/Makefile
+index 38e6ba917..a99172b6e 100644
+--- a/drivers/media/platform/mediatek/Makefile
++++ b/drivers/media/platform/mediatek/Makefile
+@@ -4,3 +4,4 @@ obj-y += mdp/
+ obj-y += vcodec/
+ obj-y += vpu/
+ obj-y += mdp3/
++obj-y += tb7305x-cam/
+diff --git a/drivers/media/platform/mediatek/tb7305x-cam/Kconfig b/drivers/media/platform/mediatek/tb7305x-cam/Kconfig
+new file mode 100644
+index 000000000..4ba59024e
+--- /dev/null
++++ b/drivers/media/platform/mediatek/tb7305x-cam/Kconfig
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config VIDEO_TB7305X_CAM
++	bool "Cameras of the Lenovo Tab M7 TB-7305X"
++	depends on VIDEO_DEV=y && I2C=y && OF
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	select MFD_SYSCON
++	select VIDEOBUF2_DMA_CONTIG
++	help
++	  Front and rear camera (two GalaxyCore GC2375H) of the Lenovo
++	  TB-7305X, on the CSI receivers and the CAMSV of the MT6739.
++	  They give raw Bayer pictures, one camera at a time.
+diff --git a/drivers/media/platform/mediatek/tb7305x-cam/Makefile b/drivers/media/platform/mediatek/tb7305x-cam/Makefile
+new file mode 100644
+index 000000000..ed107a847
+--- /dev/null
++++ b/drivers/media/platform/mediatek/tb7305x-cam/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_VIDEO_TB7305X_CAM) += tb7305x-cam.o
+diff --git a/drivers/media/platform/mediatek/tb7305x-cam/gc2375h-regs.h b/drivers/media/platform/mediatek/tb7305x-cam/gc2375h-regs.h
+new file mode 100644
+index 000000000..b007f92a0
+--- /dev/null
++++ b/drivers/media/platform/mediatek/tb7305x-cam/gc2375h-regs.h
+@@ -0,0 +1,106 @@
++/* Generated from the Lenovo gc2375h driver (GPL). Mirror registers: rear normal, front H+V. */
++#define GC2375H_REAR_MIRROR {0xd4,0x00,0x3c,0x00,0x03}
++#define GC2375H_FRONT_MIRROR {0xd7,0x3c,0x00,0xc0,0x00}
++static const u8 gc2375h_init[][2] = {
++	{ 0xfe, 0x00 },
++	{ 0xfe, 0x00 },
++	{ 0xfe, 0x00 },
++	{ 0xf7, 0x03 },
++	{ 0xf8, 0x1b },
++	{ 0xf9, 0x42 },
++	{ 0xfa, 0x88 },
++	{ 0xfc, 0x8e },
++	{ 0xfe, 0x00 },
++	{ 0x88, 0x03 },
++	{ 0x03, 0x04 },
++	{ 0x04, 0x65 },
++	{ 0x05, 0x02 },
++	{ 0x06, 0x5a },
++	{ 0x07, 0x00 },
++	{ 0x08, 0x10 },
++	{ 0x09, 0x00 },
++	{ 0x0a, 0x04 },
++	{ 0x0b, 0x00 },
++	{ 0x0c, 0x14 },
++	{ 0x0d, 0x04 },
++	{ 0x0e, 0xb8 },
++	{ 0x0f, 0x06 },
++	{ 0x10, 0x48 },
++	{ 0x17, 0xd4 },
++	{ 0x1c, 0x10 },
++	{ 0x1d, 0x13 },
++	{ 0x20, 0x0b },
++	{ 0x21, 0x6d },
++	{ 0x22, 0x0c },
++	{ 0x25, 0xc1 },
++	{ 0x26, 0x0e },
++	{ 0x27, 0x22 },
++	{ 0x29, 0x5f },
++	{ 0x2b, 0x88 },
++	{ 0x2f, 0x12 },
++	{ 0x38, 0x86 },
++	{ 0x3d, 0x00 },
++	{ 0xcd, 0xa3 },
++	{ 0xce, 0x57 },
++	{ 0xd0, 0x09 },
++	{ 0xd1, 0xca },
++	{ 0xd2, 0x34 },
++	{ 0xd3, 0xbb },
++	{ 0xd8, 0x60 },
++	{ 0xe0, 0x08 },
++	{ 0xe1, 0x1f },
++	{ 0xe4, 0xf8 },
++	{ 0xe5, 0x0c },
++	{ 0xe6, 0x10 },
++	{ 0xe7, 0xcc },
++	{ 0xe8, 0x02 },
++	{ 0xe9, 0x01 },
++	{ 0xea, 0x02 },
++	{ 0xeb, 0x01 },
++	{ 0x90, 0x01 },
++	{ 0x92, 0x04 },
++	{ 0x94, 0x04 },
++	{ 0x95, 0x04 },
++	{ 0x96, 0xb0 },
++	{ 0x97, 0x06 },
++	{ 0x98, 0x40 },
++	{ 0x18, 0x02 },
++	{ 0x1a, 0x18 },
++	{ 0x28, 0x00 },
++	{ 0x3f, 0x40 },
++	{ 0x40, 0x26 },
++	{ 0x41, 0x00 },
++	{ 0x43, 0x03 },
++	{ 0x4a, 0x00 },
++	{ 0x4e, 0x00 },
++	{ 0x4f, 0x3c },
++	{ 0x66, 0x00 },
++	{ 0x67, 0x03 },
++	{ 0x68, 0x00 },
++	{ 0xb0, 0x58 },
++	{ 0xb1, 0x01 },
++	{ 0xb2, 0x00 },
++	{ 0xb6, 0x00 },
++	{ 0xef, 0x90 },
++	{ 0xfe, 0x03 },
++	{ 0x01, 0x03 },
++	{ 0x02, 0x33 },
++	{ 0x03, 0x90 },
++	{ 0x04, 0x04 },
++	{ 0x05, 0x00 },
++	{ 0x06, 0x80 },
++	{ 0x11, 0x2b },
++	{ 0x12, 0xd0 },
++	{ 0x13, 0x07 },
++	{ 0x15, 0x00 },
++	{ 0x21, 0x08 },
++	{ 0x22, 0x05 },
++	{ 0x23, 0x13 },
++	{ 0x24, 0x02 },
++	{ 0x25, 0x13 },
++	{ 0x26, 0x08 },
++	{ 0x29, 0x06 },
++	{ 0x2a, 0x08 },
++	{ 0x2b, 0x08 },
++	{ 0xfe, 0x00 },
++};
+diff --git a/drivers/media/platform/mediatek/tb7305x-cam/tb7305x-cam.c b/drivers/media/platform/mediatek/tb7305x-cam/tb7305x-cam.c
+new file mode 100644
+index 000000000..2a56c742e
+--- /dev/null
++++ b/drivers/media/platform/mediatek/tb7305x-cam/tb7305x-cam.c
+@@ -0,0 +1,874 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Cameras of the Lenovo Tab M7 TB-7305X (MT6739): two GalaxyCore GC2375H.
++ *
++ * Path: sensor -> CSI receiver -> SENINF -> CAMSV -> memory. The picture is the raw Bayer
++ * 1600x1200, 10 bit packed (V4L2 "MBBA"/"MBRA"); colours and exposure are up to the program.
++ * One /dev/video per camera, one camera at a time (shared clock, power and CAMSV).
++ *
++ * The two sensors have the same I2C address on the same bus and only the one that is powered
++ * answers, so they are not I2C clients of their own: this driver handles the whole path.
++ *
++ * Register use worked out from Lenovo's 4.4 kernel and from the behaviour of the hardware.
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-dev.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-ioctl.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-v4l2.h>
++#include "gc2375h-regs.h"
++
++#define NAME		"tb7305x-cam"
++#define WIDTH		1600
++#define HEIGHT		1200
++#define STRIDE		(WIDTH * 10 / 8)
++#define FRAME_SIZE	(STRIDE * HEIGHT)
++#define FOURCC_BGGR	v4l2_fourcc('M', 'B', 'B', 'A')
++#define FOURCC_RGGB	v4l2_fourcc('M', 'B', 'R', 'A')
++
++#define SENSOR_ADDR	0x17
++#define SENSOR_ID	0x2375
++
++/* SPM: power of the ISP */
++#define SPM_PWR_STATUS		0x180
++#define SPM_PWR_STATUS_2ND	0x184
++#define SPM_ISP_STA		BIT(5)
++#define SPM_ISP_PWR_CON		0x308
++#define PWR_RST_B		BIT(0)
++#define PWR_ISO			BIT(1)
++#define PWR_ON			BIT(2)
++#define PWR_ON_2ND		BIT(3)
++#define PWR_CLK_DIS		BIT(4)
++#define PWR_SRAM_PDN		BIT(5)
++#define PWR_SRAM_PDN_ACK	BIT(6)
++
++/* CAMSV */
++#define SV_MODULE_EN	0x000
++#define SV_FMT_SEL	0x004
++#define SV_INT_EN	0x008
++#define SV_INT_STATUS	0x00c
++#define SV_SW_CTL	0x010
++#define SV_CLK_EN	0x020
++#define SV_PAK		0x03c
++#define SV_IMGO_BASE	0x208
++#define SV_IMGO_OFFSET	0x20c
++#define SV_IMGO_XSIZE	0x210
++#define SV_IMGO_YSIZE	0x214
++#define SV_IMGO_STRIDE	0x218
++#define SV_TG_SEN_MODE	0x410
++#define SV_TG_VF_CON	0x414
++#define SV_TG_GRAB_PXL	0x418
++#define SV_TG_GRAB_LIN	0x41c
++#define SV_TG_PATH_CFG	0x420
++#define INT_TG_ERR	BIT(4)
++#define INT_SOF		BIT(7)
++#define INT_DONE	BIT(10)
++#define INT_IMGO_ERR	(BIT(16) | BIT(17))
++
++struct cam_buffer {
++	struct vb2_v4l2_buffer vb;
++	struct list_head list;
++};
++
++struct cam {
++	const char *name;
++	const u8 *mirror;
++	u32 fourcc;
++	u8 port;
++	struct gpio_desc *reset, *powerdown;
++	struct video_device vdev;
++	struct vb2_queue queue;
++	struct mutex qlock;
++	struct v4l2_ctrl_handler ctrls;
++	struct list_head bufs;
++};
++
++static const u8 rear_mirror[] = GC2375H_REAR_MIRROR, front_mirror[] = GC2375H_FRONT_MIRROR;
++static const u8 mirror_regs[] = { 0x17, 0x4e, 0x4f, 0x66, 0x67 };
++
++static struct cam cams[] = {
++	{ .name = "rear", .mirror = rear_mirror, .fourcc = FOURCC_RGGB, .port = 1 },
++	{ .name = "front", .mirror = front_mirror, .fourcc = FOURCC_BGGR, .port = 0 },
++};
++
++static const struct { const char *name; int uv; } supplies[] = {
++	{ "vcamio", 1800000 }, { "vcamd", 1800000 }, { "vcama", 2800000 },
++};
++
++/* Only one instance can exist. */
++static void __iomem *smi, *imgsys, *larb, *seninf, *sv, *csi_ana;
++static struct regmap *spm;
++static struct regulator *regs[ARRAY_SIZE(supplies)];
++static struct clk *mclk, *scam;
++static struct pinctrl *pins;
++static struct pinctrl_state *pins_off, *pins_on;
++static struct i2c_adapter *adap;
++static struct device *cam_dev;
++static struct v4l2_device v4l2_dev;
++
++static DEFINE_MUTEX(hw_lock);		/* power, sensor and choice of the active camera */
++static struct cam *active;
++static DEFINE_SPINLOCK(buf_lock);	/* buffer lists and what follows */
++static struct cam_buffer *cur, *next;
++static bool running;
++static u32 sequence, errors;
++
++static void set(void __iomem *r, u32 v) { writel(readl(r) | v, r); }
++static void clr(void __iomem *r, u32 v) { writel(readl(r) & ~v, r); }
++static void field(void __iomem *r, u32 mask, u32 v) { writel((readl(r) & ~mask) | v, r); }
++
++/* ------------------------------------------------------------------ power */
++
++static int isp_on(void)
++{
++	u32 v;
++	int i, ret;
++
++	regmap_set_bits(spm, SPM_ISP_PWR_CON, PWR_ON);
++	regmap_set_bits(spm, SPM_ISP_PWR_CON, PWR_ON_2ND);
++	ret = regmap_read_poll_timeout(spm, SPM_PWR_STATUS, v, v & SPM_ISP_STA, 10, 100000) ?:
++	      regmap_read_poll_timeout(spm, SPM_PWR_STATUS_2ND, v, v & SPM_ISP_STA, 10, 100000);
++	if (ret)
++		return ret;
++	regmap_clear_bits(spm, SPM_ISP_PWR_CON, PWR_CLK_DIS);
++	regmap_clear_bits(spm, SPM_ISP_PWR_CON, PWR_ISO);
++	regmap_set_bits(spm, SPM_ISP_PWR_CON, PWR_RST_B);
++	regmap_clear_bits(spm, SPM_ISP_PWR_CON, PWR_SRAM_PDN);
++	ret = regmap_read_poll_timeout(spm, SPM_ISP_PWR_CON, v, !(v & PWR_SRAM_PDN_ACK), 10, 100000);
++	if (ret)
++		return ret;
++	writel(0xf, smi + 0x108);	/* smi common and its links */
++	writel(0x3e1, imgsys + 0x8);	/* larb2, cam_smi, cam, sen_tg, sen_cam, camsv */
++	/* Nobody drives the M4U here: without this the writes go through it and get lost. */
++	for (i = 0; i <= 10; i++)
++		writel(0, larb + 0x380 + i * 4);
++	return 0;
++}
++
++static void isp_off(void)
++{
++	u32 v;
++
++	writel(0x3e1, imgsys + 0x4);
++	regmap_set_bits(spm, SPM_ISP_PWR_CON, PWR_SRAM_PDN);
++	regmap_read_poll_timeout(spm, SPM_ISP_PWR_CON, v, v & PWR_SRAM_PDN_ACK, 10, 100000);
++	regmap_set_bits(spm, SPM_ISP_PWR_CON, PWR_ISO);
++	regmap_set_bits(spm, SPM_ISP_PWR_CON, PWR_CLK_DIS);
++	regmap_clear_bits(spm, SPM_ISP_PWR_CON, PWR_RST_B);
++	regmap_clear_bits(spm, SPM_ISP_PWR_CON, PWR_ON);
++	regmap_clear_bits(spm, SPM_ISP_PWR_CON, PWR_ON_2ND);
++	regmap_read_poll_timeout(spm, SPM_PWR_STATUS, v, !(v & SPM_ISP_STA), 10, 100000);
++}
++
++static void sensor_off(struct cam *c, int nregs)
++{
++	gpiod_set_value_cansleep(c->reset, 1);
++	gpiod_set_value_cansleep(c->powerdown, 1);
++	pinctrl_select_state(pins, pins_off);
++	while (nregs--)
++		regulator_disable(regs[nregs]);
++	clk_disable_unprepare(mclk);
++}
++
++static int sensor_on(struct cam *c)
++{
++	int i, ret = clk_prepare_enable(mclk);
++
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(supplies); i++) {
++		ret = regulator_set_voltage(regs[i], supplies[i].uv, supplies[i].uv) ?: regulator_enable(regs[i]);
++		if (ret) {
++			sensor_off(c, i);
++			return ret;
++		}
++		usleep_range(1000, 1500);
++	}
++	ret = pinctrl_select_state(pins, pins_on);
++	if (ret) {
++		sensor_off(c, i);
++		return ret;
++	}
++	usleep_range(100, 200);
++	gpiod_set_value_cansleep(c->powerdown, 0);
++	gpiod_set_value_cansleep(c->reset, 0);
++	usleep_range(5000, 6000);
++	return 0;
++}
++
++/* ------------------------------------------------------------------ sensor */
++
++static int sensor_wr(u8 r, u8 v)
++{
++	u8 b[2] = { r, v };
++	struct i2c_msg m = { .addr = SENSOR_ADDR, .len = 2, .buf = b };
++	int n = i2c_transfer(adap, &m, 1);
++
++	return n == 1 ? 0 : n < 0 ? n : -EIO;
++}
++
++static int sensor_rd(u8 r)
++{
++	u8 v = 0;
++	struct i2c_msg m[] = {
++		{ .addr = SENSOR_ADDR, .len = 1, .buf = &r },
++		{ .addr = SENSOR_ADDR, .flags = I2C_M_RD, .len = 1, .buf = &v },
++	};
++	int n = i2c_transfer(adap, m, 2);
++
++	return n == 2 ? v : n < 0 ? n : -EIO;
++}
++
++static int sensor_start(struct cam *c)
++{
++	int i, ret = 0;
++
++	for (i = 0; i < ARRAY_SIZE(gc2375h_init) && !ret; i++) {
++		u8 r = gc2375h_init[i][0], v = gc2375h_init[i][1];
++		int k;
++
++		for (k = 0; k < ARRAY_SIZE(mirror_regs); k++)
++			if (r == mirror_regs[k])
++				v = c->mirror[k];
++		ret = sensor_wr(r, v);
++	}
++	return ret;
++}
++
++/* Gain in 1/64: analogue steps, the rest is the fine gain of the sensor. */
++static int sensor_gain(u32 gain)
++{
++	static const struct { u16 gain; u8 r20, r22; } steps[] = {
++		{ 64, 0x0b, 0x0c }, { 92, 0x0c, 0x0e }, { 128, 0x0c, 0x0e }, { 182, 0x0c, 0x0e }, { 254, 0x0c, 0x0e },
++		{ 363, 0x0e, 0x0e }, { 521, 0x0c, 0x0c }, { 725, 0x0e, 0x0e }, { 1038, 0x0c, 0x0e },
++	};
++	int i = ARRAY_SIZE(steps) - 1;
++	u32 fine;
++
++	while (i && gain < steps[i].gain)
++		i--;
++	fine = 64 * gain / steps[i].gain;
++	return sensor_wr(0xfe, 0) ?: sensor_wr(0x20, steps[i].r20) ?: sensor_wr(0x22, steps[i].r22) ?:
++	       sensor_wr(0x26, 0x0e) ?: sensor_wr(0xb6, i) ?: sensor_wr(0xb1, fine >> 6) ?:
++	       sensor_wr(0xb2, fine << 2 & 0xfc);
++}
++
++static int cam_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct cam *c = container_of(ctrl->handler, struct cam, ctrls);
++	int ret = 0;
++
++	mutex_lock(&hw_lock);
++	if (active == c) {	/* otherwise the values are applied at the start */
++		switch (ctrl->id) {
++		case V4L2_CID_EXPOSURE:
++			ret = sensor_wr(0xfe, 0) ?: sensor_wr(0x03, ctrl->val >> 8) ?: sensor_wr(0x04, ctrl->val & 0xff);
++			break;
++		case V4L2_CID_ANALOGUE_GAIN:
++			ret = sensor_gain(ctrl->val);
++			break;
++		case V4L2_CID_TEST_PATTERN:
++			ret = sensor_wr(0xfe, 0) ?: sensor_wr(0x8c, ctrl->val ? 0x11 : 0x10);
++			break;
++		}
++	}
++	mutex_unlock(&hw_lock);
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops cam_ctrl_ops = { .s_ctrl = cam_s_ctrl };
++static const char * const patterns[] = { "Disabled", "Sensor pattern" };
++
++/* ------------------------------------------------------------------ receiver */
++
++static void receiver_on(struct cam *c)
++{
++	void __iomem *sen = seninf + 0x400 * c->port, *ana = csi_ana + 0x10000 * c->port, *mux = seninf + 0x920;
++	int i;
++
++	for (i = 0; i < 4; i++)
++		set(seninf + 0x120 + 0x400 * i, BIT(31));
++	for (i = 0; i < 3; i++)
++		set(seninf + 0x100 + 0x400 * i, BIT(0));
++
++	/* mux 2 is the one that feeds CAMSV: source CSI, one point per clock, long fifo */
++	field(mux, 0x3ffff700, 0x26df8000);
++	set(mux, 3);
++	clr(mux, 3);
++	field(seninf + 0x8, 0xf00, c->port << 8);
++
++	/* analogue part, with one data lane */
++	field(sen + 0x100, 0x70000000, 0);
++	writel(readl(ana + 0x4c) & 0xfefbefbe, ana + 0x4c);
++	writel(readl(ana + 0x50) & 0xfefbefbe, ana + 0x50);
++	for (i = 0; i <= 0x10; i += 4)
++		set(ana + i, 8);
++	set(ana + 0x24, 0x01);
++	set(ana + 0x24, 0x10);
++	udelay(30);
++	clr(ana + 0x24, 0x10);
++	set(ana + 0x20, 3);
++	udelay(1);
++	for (i = 0; i <= 0x10; i += 4)
++		set(ana + i, 1);
++
++	/* offset calibration */
++	set(sen + 0x3d8, 0x10);
++	for (i = 1; i <= 8; i <<= 1)
++		set(sen + 0x3d8, i);
++	set(sen + 0x338, 1);
++	writel(0x1541, sen + 0x33c);
++	set(sen + 0x338, 4);
++	usleep_range(500, 600);
++	clr(sen + 0x338, 1);
++	clr(sen + 0x3d8, 0x1f);
++
++	writel(0, sen + 0x3ac);
++	field(sen + 0x100, 0xf000, 0x8000);
++	clr(sen + 0x3a0, 0x80);
++	writel(0x1500, sen + 0x3a8);
++	set(sen + 0x3a0, 0x04010011);
++	writel(0x80007fff, sen + 0x3b0);
++	writel(0x10, sen + 0x3d8);
++}
++
++static void receiver_off(struct cam *c)
++{
++	void __iomem *sen = seninf + 0x400 * c->port, *ana = csi_ana + 0x10000 * c->port;
++	int i;
++
++	clr(sen + 0x3a0, 0x1f);
++	clr(ana + 0x24, 1);
++	clr(ana + 0x20, 1);
++	for (i = 0; i <= 0x10; i += 4)
++		clr(ana + i, 9);
++	set(ana + 0x4c, 0x01041041);
++	set(ana + 0x50, 0x01041041);
++}
++
++static void sv_address(struct cam_buffer *b)
++{
++	writel(vb2_dma_contig_plane_dma_addr(&b->vb.vb2_buf, 0), sv + SV_IMGO_BASE);
++}
++
++static void sv_reset(void)
++{
++	u32 v;
++
++	writel(1, sv + SV_SW_CTL);
++	readl_poll_timeout(sv + SV_SW_CTL, v, v & 2, 10, 20000);
++	writel(4, sv + SV_SW_CTL);
++	writel(0, sv + SV_SW_CTL);
++}
++
++static void sv_on(struct cam_buffer *first)
++{
++	sv_reset();
++	writel(0x8005, sv + SV_CLK_EN);
++	writel(WIDTH << 16, sv + SV_TG_GRAB_PXL);
++	writel(HEIGHT << 16, sv + SV_TG_GRAB_LIN);
++	field(sv + SV_FMT_SEL, 0x0f030007, 0x01000001);		/* one point per clock, raw 10 */
++	field(sv + SV_TG_PATH_CFG, 0x13, 0x10);
++	writel(2, sv + SV_PAK);					/* packed 10 bit */
++	sv_address(first);
++	writel(0, sv + SV_IMGO_OFFSET);
++	writel(STRIDE - 1, sv + SV_IMGO_XSIZE);
++	writel(HEIGHT - 1, sv + SV_IMGO_YSIZE);
++	writel(STRIDE | 0x890000, sv + SV_IMGO_STRIDE);		/* 16 bit bus */
++	readl(sv + SV_INT_STATUS);
++	writel(INT_SOF | INT_DONE | INT_TG_ERR | INT_IMGO_ERR, sv + SV_INT_EN);
++	writel(0x15, sv + SV_MODULE_EN);
++	set(sv + SV_TG_SEN_MODE, 0x5);
++	set(sv + SV_TG_VF_CON, 0x1001);
++}
++
++static void sv_off(void)
++{
++	clr(sv + SV_TG_VF_CON, 1);
++	msleep(80);			/* the frame under way ends */
++	writel(0, sv + SV_INT_EN);
++	writel(0, sv + SV_MODULE_EN);
++	sv_reset();
++}
++
++/*
++ * The address is taken by the hardware at the start of a frame: at each start the one of the
++ * following frame is prepared. Without free buffers the same one is written again.
++ */
++static irqreturn_t cam_irq(int irq, void *arg)
++{
++	struct cam_buffer *done = NULL;
++	u32 st;
++
++	spin_lock(&buf_lock);
++	if (!running) {
++		spin_unlock(&buf_lock);
++		return IRQ_NONE;
++	}
++	st = readl(sv + SV_INT_STATUS);
++	if (st & (INT_TG_ERR | INT_IMGO_ERR))
++		errors |= st;
++	if (st & INT_DONE && cur) {
++		if (next && next != cur) {
++			done = cur;
++			done->vb.vb2_buf.timestamp = ktime_get_ns();
++			done->vb.field = V4L2_FIELD_NONE;
++			done->vb.sequence = sequence;
++			vb2_set_plane_payload(&done->vb.vb2_buf, 0, FRAME_SIZE);
++			cur = next;
++		}
++		next = NULL;
++		sequence++;
++		if (done)
++			vb2_buffer_done(&done->vb.vb2_buf, errors ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
++		errors = 0;
++	}
++	if (st & INT_SOF && cur && !next) {
++		next = list_first_entry_or_null(&active->bufs, struct cam_buffer, list);
++		if (next)
++			list_del(&next->list);
++		else
++			next = cur;
++		sv_address(next);
++	}
++	spin_unlock(&buf_lock);
++	return st ? IRQ_HANDLED : IRQ_NONE;
++}
++
++/* ------------------------------------------------------------------ buffers */
++
++static int q_setup(struct vb2_queue *q, unsigned int *nbufs, unsigned int *nplanes, unsigned int sizes[], struct device *devs[])
++{
++	if (*nplanes)
++		return *nplanes != 1 || sizes[0] < FRAME_SIZE ? -EINVAL : 0;
++	*nplanes = 1;
++	sizes[0] = FRAME_SIZE;
++	return 0;
++}
++
++static int q_prepare(struct vb2_buffer *vb)
++{
++	return vb2_plane_size(vb, 0) < FRAME_SIZE ? -EINVAL : 0;
++}
++
++static void q_queue(struct vb2_buffer *vb)
++{
++	struct cam *c = vb2_get_drv_priv(vb->vb2_queue);
++	struct cam_buffer *b = container_of(to_vb2_v4l2_buffer(vb), struct cam_buffer, vb);
++	unsigned long flags;
++
++	spin_lock_irqsave(&buf_lock, flags);
++	list_add_tail(&b->list, &c->bufs);
++	spin_unlock_irqrestore(&buf_lock, flags);
++}
++
++static void give_back(struct cam *c, enum vb2_buffer_state state)
++{
++	struct cam_buffer *b, *t;
++	unsigned long flags;
++
++	spin_lock_irqsave(&buf_lock, flags);
++	running = false;
++	if (next && next != cur)
++		vb2_buffer_done(&next->vb.vb2_buf, state);
++	if (cur)
++		vb2_buffer_done(&cur->vb.vb2_buf, state);
++	cur = next = NULL;
++	list_for_each_entry_safe(b, t, &c->bufs, list) {
++		list_del(&b->list);
++		vb2_buffer_done(&b->vb.vb2_buf, state);
++	}
++	spin_unlock_irqrestore(&buf_lock, flags);
++}
++
++static int q_start(struct vb2_queue *q, unsigned int count)
++{
++	struct cam *c = vb2_get_drv_priv(q), *busy;
++	struct cam_buffer *b, *t;
++	unsigned long flags;
++	int ret;
++
++	mutex_lock(&hw_lock);
++	busy = active;
++	if (!busy)
++		active = c;
++	mutex_unlock(&hw_lock);
++	if (busy) {
++		/* cur, next and running belong to the other camera */
++		spin_lock_irqsave(&buf_lock, flags);
++		list_for_each_entry_safe(b, t, &c->bufs, list) {
++			list_del(&b->list);
++			vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_QUEUED);
++		}
++		spin_unlock_irqrestore(&buf_lock, flags);
++		return -EBUSY;
++	}
++
++	ret = clk_prepare_enable(scam);
++	if (ret)
++		goto clock;
++	ret = isp_on();
++	if (ret)
++		goto isp;
++	ret = sensor_on(c);
++	if (ret)
++		goto isp;
++	receiver_on(c);
++
++	spin_lock_irqsave(&buf_lock, flags);
++	cur = list_first_entry(&c->bufs, struct cam_buffer, list);
++	list_del(&cur->list);
++	next = NULL;
++	sequence = errors = 0;
++	running = true;
++	spin_unlock_irqrestore(&buf_lock, flags);
++	sv_on(cur);
++
++	mutex_lock(&hw_lock);
++	ret = sensor_start(c);
++	mutex_unlock(&hw_lock);
++	if (!ret)
++		ret = v4l2_ctrl_handler_setup(&c->ctrls);
++	if (!ret)
++		return 0;
++
++	sv_off();
++	receiver_off(c);
++	sensor_off(c, ARRAY_SIZE(supplies));
++isp:
++	isp_off();
++	clk_disable_unprepare(scam);
++clock:
++	dev_err(cam_dev, "%s camera does not start: %d\n", c->name, ret);
++	give_back(c, VB2_BUF_STATE_QUEUED);
++	mutex_lock(&hw_lock);
++	active = NULL;
++	mutex_unlock(&hw_lock);
++	return ret;
++}
++
++static void q_stop(struct vb2_queue *q)
++{
++	struct cam *c = vb2_get_drv_priv(q);
++
++	sv_off();
++	give_back(c, VB2_BUF_STATE_ERROR);
++	mutex_lock(&hw_lock);
++	receiver_off(c);
++	sensor_off(c, ARRAY_SIZE(supplies));
++	isp_off();
++	clk_disable_unprepare(scam);
++	active = NULL;
++	mutex_unlock(&hw_lock);
++}
++
++static const struct vb2_ops cam_qops = {
++	.queue_setup = q_setup,
++	.buf_prepare = q_prepare,
++	.buf_queue = q_queue,
++	.start_streaming = q_start,
++	.stop_streaming = q_stop,
++};
++
++/* ------------------------------------------------------------------ V4L2 */
++
++static int cam_querycap(struct file *f, void *fh, struct v4l2_capability *cap)
++{
++	struct cam *c = video_drvdata(f);
++
++	strscpy(cap->driver, NAME, sizeof(cap->driver));
++	snprintf(cap->card, sizeof(cap->card), "gc2375h %s", c->name);
++	strscpy(cap->bus_info, "platform:" NAME, sizeof(cap->bus_info));
++	return 0;
++}
++
++static int cam_enum_fmt(struct file *f, void *fh, struct v4l2_fmtdesc *d)
++{
++	struct cam *c = video_drvdata(f);
++
++	if (d->index)
++		return -EINVAL;
++	d->pixelformat = c->fourcc;
++	strscpy(d->description, "10-bit Bayer, MTK packed", sizeof(d->description));
++	return 0;
++}
++
++static int cam_fmt(struct file *f, void *fh, struct v4l2_format *fmt)
++{
++	struct cam *c = video_drvdata(f);
++	struct v4l2_pix_format_mplane *p = &fmt->fmt.pix_mp;
++
++	memset(p, 0, sizeof(*p));
++	p->width = WIDTH;
++	p->height = HEIGHT;
++	p->pixelformat = c->fourcc;
++	p->field = V4L2_FIELD_NONE;
++	p->colorspace = V4L2_COLORSPACE_RAW;
++	p->num_planes = 1;
++	p->plane_fmt[0].bytesperline = STRIDE;
++	p->plane_fmt[0].sizeimage = FRAME_SIZE;
++	return 0;
++}
++
++static int cam_framesizes(struct file *f, void *fh, struct v4l2_frmsizeenum *s)
++{
++	struct cam *c = video_drvdata(f);
++
++	if (s->index || s->pixel_format != c->fourcc)
++		return -EINVAL;
++	s->type = V4L2_FRMSIZE_TYPE_DISCRETE;
++	s->discrete.width = WIDTH;
++	s->discrete.height = HEIGHT;
++	return 0;
++}
++
++static int cam_enum_input(struct file *f, void *fh, struct v4l2_input *i)
++{
++	if (i->index)
++		return -EINVAL;
++	i->type = V4L2_INPUT_TYPE_CAMERA;
++	strscpy(i->name, "Camera", sizeof(i->name));
++	return 0;
++}
++
++static int cam_g_input(struct file *f, void *fh, unsigned int *i) { *i = 0; return 0; }
++static int cam_s_input(struct file *f, void *fh, unsigned int i) { return i ? -EINVAL : 0; }
++
++static const struct v4l2_ioctl_ops cam_ioctl = {
++	.vidioc_querycap = cam_querycap,
++	.vidioc_enum_fmt_vid_cap = cam_enum_fmt,
++	.vidioc_g_fmt_vid_cap_mplane = cam_fmt,
++	.vidioc_s_fmt_vid_cap_mplane = cam_fmt,
++	.vidioc_try_fmt_vid_cap_mplane = cam_fmt,
++	.vidioc_enum_framesizes = cam_framesizes,
++	.vidioc_enum_input = cam_enum_input,
++	.vidioc_g_input = cam_g_input,
++	.vidioc_s_input = cam_s_input,
++	.vidioc_reqbufs = vb2_ioctl_reqbufs,
++	.vidioc_create_bufs = vb2_ioctl_create_bufs,
++	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
++	.vidioc_querybuf = vb2_ioctl_querybuf,
++	.vidioc_qbuf = vb2_ioctl_qbuf,
++	.vidioc_dqbuf = vb2_ioctl_dqbuf,
++	.vidioc_expbuf = vb2_ioctl_expbuf,
++	.vidioc_streamon = vb2_ioctl_streamon,
++	.vidioc_streamoff = vb2_ioctl_streamoff,
++	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
++	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
++};
++
++static const struct v4l2_file_operations cam_fops = {
++	.owner = THIS_MODULE,
++	.open = v4l2_fh_open,
++	.release = vb2_fop_release,
++	.poll = vb2_fop_poll,
++	.mmap = vb2_fop_mmap,
++	.unlocked_ioctl = video_ioctl2,
++};
++
++static int cam_register(struct cam *c)
++{
++	struct vb2_queue *q = &c->queue;
++	struct video_device *v = &c->vdev;
++	int ret;
++
++	mutex_init(&c->qlock);
++	INIT_LIST_HEAD(&c->bufs);
++	v4l2_ctrl_handler_init(&c->ctrls, 3);
++	/* in lines of 22.9 us; beyond 1240 the sensor slows down */
++	v4l2_ctrl_new_std(&c->ctrls, &cam_ctrl_ops, V4L2_CID_EXPOSURE, 1, 4000, 1, 1000);
++	v4l2_ctrl_new_std(&c->ctrls, &cam_ctrl_ops, V4L2_CID_ANALOGUE_GAIN, 64, 2048, 1, 128);
++	v4l2_ctrl_new_std_menu_items(&c->ctrls, &cam_ctrl_ops, V4L2_CID_TEST_PATTERN, 1, 0, 0, patterns);
++	ret = c->ctrls.error;
++	if (ret)
++		goto ctrls;
++
++	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++	q->io_modes = VB2_MMAP | VB2_DMABUF;
++	q->drv_priv = c;
++	q->buf_struct_size = sizeof(struct cam_buffer);
++	q->ops = &cam_qops;
++	q->mem_ops = &vb2_dma_contig_memops;
++	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
++	q->min_queued_buffers = 2;
++	q->allow_cache_hints = 1;	/* the raw picture is read by the CPU */
++	q->lock = &c->qlock;
++	q->dev = cam_dev;
++	ret = vb2_queue_init(q);
++	if (ret)
++		goto ctrls;
++
++	snprintf(v->name, sizeof(v->name), NAME " %s", c->name);
++	v->fops = &cam_fops;
++	v->ioctl_ops = &cam_ioctl;
++	v->release = video_device_release_empty;
++	v->v4l2_dev = &v4l2_dev;
++	v->ctrl_handler = &c->ctrls;
++	v->queue = q;
++	v->lock = &c->qlock;
++	v->device_caps = V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_STREAMING;
++	video_set_drvdata(v, c);
++	ret = video_register_device(v, VFL_TYPE_VIDEO, -1);
++	if (!ret)
++		return 0;
++ctrls:
++	v4l2_ctrl_handler_free(&c->ctrls);
++	return ret;
++}
++
++/* ------------------------------------------------------------------ start */
++
++static void put_adapter(void *arg)
++{
++	i2c_put_adapter(arg);
++}
++
++static int get_resources(struct platform_device *pdev)
++{
++	static const struct { const char *name; void __iomem **base; } areas[] = {
++		{ "imgsys", &imgsys }, { "larb", &larb }, { "seninf", &seninf },
++		{ "camsv", &sv }, { "csi", &csi_ana }, { "smi", &smi },
++	};
++	struct device *dev = &pdev->dev;
++	struct device_node *bus;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(areas); i++) {
++		struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, areas[i].name);
++
++		/* not exclusive: "smi" is inside the registers of the display */
++		*areas[i].base = res ? devm_ioremap(dev, res->start, resource_size(res)) : NULL;
++		if (!*areas[i].base)
++			return dev_err_probe(dev, -EINVAL, "registers \"%s\"\n", areas[i].name);
++	}
++	spm = syscon_regmap_lookup_by_phandle(dev->of_node, "mediatek,scpsys");
++	if (IS_ERR(spm))
++		return dev_err_probe(dev, PTR_ERR(spm), "scpsys\n");
++	mclk = devm_clk_get(dev, "mclk");
++	if (IS_ERR(mclk))
++		return dev_err_probe(dev, PTR_ERR(mclk), "clock mclk\n");
++	scam = devm_clk_get(dev, "scam");
++	if (IS_ERR(scam))
++		return dev_err_probe(dev, PTR_ERR(scam), "clock scam\n");
++	for (i = 0; i < ARRAY_SIZE(supplies); i++) {
++		regs[i] = devm_regulator_get(dev, supplies[i].name);
++		if (IS_ERR(regs[i]))
++			return dev_err_probe(dev, PTR_ERR(regs[i]), "supply %s\n", supplies[i].name);
++	}
++	pins = devm_pinctrl_get(dev);
++	if (IS_ERR(pins))
++		return dev_err_probe(dev, PTR_ERR(pins), "pins\n");
++	pins_off = pinctrl_lookup_state(pins, "default");
++	pins_on = pinctrl_lookup_state(pins, "active");
++	if (IS_ERR(pins_off) || IS_ERR(pins_on))
++		return dev_err_probe(dev, -EINVAL, "pin states\n");
++	for (i = 0; i < ARRAY_SIZE(cams); i++) {
++		struct cam *c = &cams[i];
++
++		/* both off: they answer at the same address */
++		c->reset = devm_gpiod_get(dev, i ? "front-reset" : "rear-reset", GPIOD_OUT_HIGH);
++		if (IS_ERR(c->reset))
++			return dev_err_probe(dev, PTR_ERR(c->reset), "%s reset\n", c->name);
++		c->powerdown = devm_gpiod_get(dev, i ? "front-powerdown" : "rear-powerdown", GPIOD_OUT_HIGH);
++		if (IS_ERR(c->powerdown))
++			return dev_err_probe(dev, PTR_ERR(c->powerdown), "%s powerdown\n", c->name);
++	}
++
++	bus = of_parse_phandle(dev->of_node, "i2c-bus", 0);
++	if (!bus)
++		return dev_err_probe(dev, -EINVAL, "i2c-bus\n");
++	adap = of_get_i2c_adapter_by_node(bus);
++	of_node_put(bus);
++	if (!adap)
++		return dev_err_probe(dev, -EPROBE_DEFER, "I2C bus not ready\n");
++	ret = devm_add_action_or_reset(dev, put_adapter, adap);
++	return ret;
++}
++
++static int cam_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	int i, ret, irq, found = 0;
++
++	if (cam_dev)
++		return -EBUSY;
++	ret = get_resources(pdev);
++	if (ret)
++		return ret;
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32)) ?:
++	      vb2_dma_contig_set_max_seg_size(dev, DMA_BIT_MASK(32)) ?:
++	      devm_request_irq(dev, irq, cam_irq, 0, NAME, cams) ?:
++	      v4l2_device_register(dev, &v4l2_dev);
++	if (ret)
++		return ret;
++	cam_dev = dev;
++
++	for (i = 0; i < ARRAY_SIZE(cams); i++) {
++		int hi, lo;
++
++		ret = sensor_on(&cams[i]);
++		if (ret) {
++			dev_err(dev, "%s camera: power %d\n", cams[i].name, ret);
++			continue;
++		}
++		hi = sensor_rd(0xf0);
++		lo = sensor_rd(0xf1);
++		sensor_off(&cams[i], ARRAY_SIZE(supplies));
++		if (hi < 0 || lo < 0 || (hi << 8 | lo) != SENSOR_ID) {
++			dev_err(dev, "%s camera: no answer (%d %d)\n", cams[i].name, hi, lo);
++			continue;
++		}
++		ret = cam_register(&cams[i]);
++		if (ret) {
++			dev_err(dev, "%s camera: %d\n", cams[i].name, ret);
++			continue;
++		}
++		found++;
++		dev_info(dev, "%s camera: GC2375H, /dev/video%d\n", cams[i].name, cams[i].vdev.num);
++	}
++	if (found)
++		return 0;
++	v4l2_device_unregister(&v4l2_dev);
++	cam_dev = NULL;
++	return -ENODEV;
++}
++
++static const struct of_device_id cam_match[] = {
++	{ .compatible = "lenovo,tb7305x-camera" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, cam_match);
++
++static struct platform_driver cam_driver = {
++	.probe = cam_probe,
++	.driver = {
++		.name = NAME,
++		.of_match_table = cam_match,
++		/* the state is static and the video devices stay: no unbinding */
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(cam_driver);
++
++MODULE_DESCRIPTION("Cameras of the Lenovo Tab M7 TB-7305X");
++MODULE_LICENSE("GPL");

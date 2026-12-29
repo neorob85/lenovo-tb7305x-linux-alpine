@@ -14,7 +14,7 @@
 | Speaker amplifier | enable on GPIO 24 | MT6357 line out |
 | Accelerometer | mCube MC34xx | I²C1 `0x4c` (no driver here) |
 | Proximity / SAR | Semtech SX9310 | I²C1 `0x28` (no driver here) |
-| Cameras | GalaxyCore GC2375H | I²C2 (no driver here) |
+| Cameras | two GalaxyCore GC2375H, 1600×1200 | I²C2 `0x17` (both), rear on CSI1, front on CSI0 |
 | Wi-Fi, BT, GPS, FM | CONSYS in the SoC + MT6627 radio | |
 
 ## Partitions that matter
@@ -65,6 +65,39 @@ amixer cset name='Line Out Source' Playback
 amixer cset name='Lineout Volume' 8
 speaker-test -D hw:0,0 -c 2 -r 48000 -F S16_LE -t sine -l 1
 ```
+
+## Microphone
+
+It is on the `AIN0` input of the MT6357. The mixer is not set at boot. `Mic Volume` 3 is 18 dB:
+
+```
+amixer cset name='Mic Type Mux' ACC
+amixer cset name='PGA L Mux' AIN0
+amixer cset name='PGA R Mux' AIN0
+amixer cset name='Mic Volume' 3,3
+amixer cset name='UL1_CH1 ADDA_UL_CH1' 1
+amixer cset name='UL1_CH2 ADDA_UL_CH2' 1
+arecord -D hw:0,2 -f S16_LE -r 48000 -c 2 -d 5 test.wav
+```
+
+## Cameras
+
+The driver is `tb7305x-cam`, built into the kernel (`CONFIG_VIDEO_TB7305X_CAM`).
+
+- `/dev/video0` is the rear camera (`MBRA`, red first), `/dev/video1` the front one (`MBBA`, blue first).
+  They share clock, supplies and I²C address, so only one works at a time: the other gets `EBUSY`.
+- The pictures are the raw data of the sensor: Bayer, 10 bit, MediaTek packing (4 points in 5 bytes, low bits
+  first), 2000 bytes per row, black level 64. The kernel port has no driver for the MediaTek image
+  processor: colours, white balance and automatic exposure are up to the program.
+- V4L2 multi-planar API. Controls: exposure (lines of 22.9 µs; more than about 1240 slow the camera down),
+  analogue gain (64 = 1×) and test pattern.
+- Ask for the buffers with `V4L2_MEMORY_FLAG_NON_COHERENT`: the CPU reads them through the cache.
+- 35 pictures/s from the rear camera and 32.6 from the front one, none incomplete or lost.
+- Path: sensor → CSI receiver → SENINF (mux 2) → CAMSV → memory. After power on, larb2 sends its ports through
+  the M4U, which nobody programs here: the driver turns that off, or the pictures would get lost.
+
+**Status**: this driver and its device tree nodes were tested on the tablet, but loaded on a running kernel.
+A `boot.img` with the driver built in was compiled and not started yet.
 
 ## Known problems
 
