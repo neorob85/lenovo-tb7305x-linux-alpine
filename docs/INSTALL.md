@@ -9,10 +9,10 @@ You need:
 > ⚠️ **Read the whole page before you start.** Unlocking erases everything on the tablet. Do not skip
 > the backup: some partitions (IMEI, calibration) are unique and nobody can give them back to you.
 
-> **Status.** The procedure was done on a real tablet with an earlier version of these scripts. The
-> scripts were then translated and cleaned up: downloading, firmware extraction and both builds were
-> tested again from a clean copy, but the backup, `boot-from-ram.sh` and `install-alpine.sh` were not
-> run again on a tablet in this form. Reports are welcome.
+> **Status.** On 30 December 2026 steps 2, 5, 6, 8, 9 and 10 were done again on a real tablet, from a new
+> clone of this repository. The tablet already had Linux, so steps 3 and 4 were not repeated (the backup
+> was an existing one) and rescue mode was started from `boot`, not from `recovery` as in step 7. In
+> step 10, Wi-Fi found the networks but was not connected to one. Reports are welcome.
 
 | Step | Tablet |
 |---|---|

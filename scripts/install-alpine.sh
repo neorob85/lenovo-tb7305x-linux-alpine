@@ -4,7 +4,7 @@
 [ -s "$OUT/rootfs.tar.gz" ] || die "run scripts/build-rootfs.sh first"
 t() { "$ROOT/scripts/ssh.sh" "$@"; }
 t 'grep -q "^r / tmpfs" /proc/mounts' || die "Alpine is not running from RAM: run scripts/boot-from-ram.sh first"
-P=$(t 'for p in /sys/block/mmcblk0/mmcblk0p*; do grep -qx PARTNAME=userdata $p/uevent && echo "$(basename $p) $(cat $p/size)"; done')
+P=$(t 'for p in /sys/block/mmcblk0/mmcblk0p*; do grep -qx PARTNAME=userdata $p/uevent && echo "$(basename $p) $(cat $p/size)"; done; true')
 read -r DEV SECTORS <<< "$P"
 [[ $DEV =~ ^mmcblk0p[0-9]+$ ]] && [ "$SECTORS" -gt 10000000 ] || die "userdata not found (got: $P)"
 t "! grep -q '^/dev/$DEV ' /proc/mounts" || die "$DEV is mounted"
