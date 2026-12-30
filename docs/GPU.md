@@ -19,25 +19,25 @@ Based on commit `67422666a47ffdcb9339e1707cadd772efd8b370` of https://github.com
 
 `PVR_FAST_SHADERS=1` turns on the second and third. It hides `VK_EXT_color_write_enable`.
 
-It was built in an Alpine 3.25 x86_64 chroot with clang and lld, for armv7, with these options:
+`scripts/build-mesa.sh` downloads it, applies the patch and builds it for armv7 in an Alpine x86_64 system
+under `work/`. The result, `out/mesa-pvr-armv7.tar.gz`, goes into `/opt/mesa-pvr` when `build-rootfs.sh`
+runs. On a tablet that already has Alpine:
 
 ```
--Dgallium-drivers=zink -Dvulkan-drivers=imagination -Dplatforms=wayland -Dglx=disabled -Degl=enabled
--Dgbm=enabled -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dllvm=disabled -Dmesa-clc=system
--Dprecomp-compiler=system -Dglvnd=disabled -Dvideo-codecs=
+scripts/ssh.sh 'apk add vulkan-loader libdrm libexpat zstd-libs wayland-libs-client libstdc++ libgcc'
+scripts/ssh.sh 'tar -xz --no-same-owner -C /' < out/mesa-pvr-armv7.tar.gz
 ```
-
-`mesa_clc`, `pco_clc` and `vtn_bindgen2` must be built first for the PC, with
-`-Dmesa-clc=enabled -Dprecomp-compiler=enabled`. There is no script for this yet.
 
 ## Use
 
-With the libraries in `/opt/mesa-pvr`:
+Programs do not use it by default. They do when they start with these variables:
 
 ```sh
-export LD_LIBRARY_PATH=/opt/mesa-pvr/lib GBM_BACKENDS_PATH=/opt/mesa-pvr/lib/gbm LIBGL_DRIVERS_PATH=/opt/mesa-pvr/lib/dri
-export VK_ICD_FILENAMES=/opt/mesa-pvr/icd.json PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1 PVR_FAST_SHADERS=1
+. /opt/mesa-pvr/env
 ```
+
+For an OpenRC service, copy that file to `/etc/conf.d/<service>`. The user of the program must be in the
+groups `video` and `render`.
 
 Do not set `MESA_LOADER_DRIVER_OVERRIDE`: Mesa must find by itself that display and GPU are two devices.
 

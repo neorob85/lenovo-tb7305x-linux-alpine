@@ -30,7 +30,7 @@ There is no desktop.
 | Cameras | ✅ front and rear, 1600×1200, one at a time, [raw pictures](docs/HARDWARE.md#cameras) |
 | Bluetooth | ✅ scan, pairing and data transfer tested with a PC. Keyboards, mice and remotes: enabled, not tested. Audio: not set up |
 | Power off | ✅ |
-| GPU | ⚠️ OpenGL ES 2.0 with a [patched Mesa](docs/GPU.md) that you build yourself; slow but correct in the tests |
+| GPU | ⚠️ OpenGL ES 2.0 with a [patched Mesa](docs/GPU.md), built by a script; slow but correct in the tests |
 | H.264 decoder | ✅ [V4L2, up to 1080p](docs/HARDWARE.md#h264-decoder), also interlaced; about 48 pictures per second at 1080p |
 | CPU frequency | ✅ 299 to 1274 MHz, stock voltages, `schedutil` |
 | CPU temperature | ✅ slows down at 80 °C, turns off at 110 °C (neither reached in the tests) |
@@ -58,7 +58,7 @@ your `boot.img`, `recovery.img` or `rootfs.tar.gz`**.
 |---|---|
 | `patches/` | kernel patches, on top of [itsvic-dev/linux-mt6739](https://github.com/itsvic-dev/linux-mt6739) (commit in `scripts/common.sh`) |
 | `config/tb7305x.config` | kernel options |
-| `mesa/` | changes to Mesa for the GPU, on top of a commit written in [docs/GPU.md](docs/GPU.md) |
+| `mesa/` | changes to Mesa for the GPU, built by `scripts/build-mesa.sh` |
 | `initramfs/init` | finds Alpine, or starts rescue mode |
 | `rootfs/` | files added to Alpine |
 | `src/reboot-to.c` | reboot into fastboot or recovery |

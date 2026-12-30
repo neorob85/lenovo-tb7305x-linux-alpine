@@ -61,7 +61,8 @@ XRGB8888. The console works on top of it.
 
 ## H.264 decoder
 
-A stateful V4L2 decoder (`mt6739-vdec`), NV12 or tiled MM21 output; FFmpeg calls it `h264_v4l2m2m`.
+A stateful V4L2 decoder (`mt6739-vdec`), NV12 or tiled MM21 output; FFmpeg calls it `h264_v4l2m2m`
+and does not choose it by itself: `ffmpeg -c:v h264_v4l2m2m -i video.mp4 ...`.
 It needs no firmware. The node number can change: look for the name in
 `/sys/class/video4linux/*/name`, because the cameras are there too.
 

@@ -4,7 +4,7 @@ You need:
 
 - a **Lenovo TB-7305X** with Android working, charged to **at least 50%**;
 - a **USB data cable**. If the connection drops, try another cable or port first;
-- an **x86_64 PC with Debian 13 or Ubuntu 24.04 or later** and about 15 GB of free disk space.
+- an **x86_64 PC with Debian 13 or Ubuntu 24.04 or later** and about 20 GB of free disk space.
 
 > ⚠️ **Read the whole page before you start.** Unlocking erases everything on the tablet. Do not skip
 > the backup: some partitions (IMEI, calibration) are unique and nobody can give them back to you.
@@ -128,10 +128,14 @@ first. Then copy the **public** key, the file ending in `.pub`:
 
 ```
 cp ~/.ssh/id_ed25519.pub private/authorized_keys
+scripts/build-mesa.sh
 TIMEZONE=Europe/London scripts/build-rootfs.sh
 ```
 
-`TIMEZONE` is optional (default UTC). To add packages: `EXTRA_PACKAGES="htop vim" scripts/build-rootfs.sh`.
+`build-mesa.sh` builds the [GPU libraries](GPU.md) in about 15 minutes (4 cores) and needs 3.5 GB of disk space. If the PC runs
+out of memory: `JOBS=2 scripts/build-mesa.sh`. To do without the GPU, skip it and add `MESA=no` to the next command.
+
+`TIMEZONE` is optional (default UTC). FFmpeg is included. To add packages: `EXTRA_PACKAGES="htop vim" scripts/build-rootfs.sh`.
 The result is `out/rootfs.tar.gz`.
 
 ## 7. Start Linux from recovery

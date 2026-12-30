@@ -5,13 +5,6 @@ need git curl sha256sum
 [ "$(uname -m)" = x86_64 ] || die "these scripts expect an x86_64 PC"
 mkdir -p "$WORK"
 
-checkout() { # repo commit directory
-	[ -d "$3/.git" ] || git init -q "$3"
-	[ "$(git -C "$3" rev-parse -q --verify HEAD || true)" = "$2" ] && return 0
-	git -C "$3" fetch -q --depth 1 "$1" "$2"
-	git -C "$3" -c advice.detachedHead=false checkout -q FETCH_HEAD
-}
-
 echo "== kernel (about 250 MB)"
 checkout "$KERNEL_REPO" "$KERNEL_COMMIT" "$KERNEL"
 SUM=$(cat "$ROOT"/patches/*.patch | sha256sum | cut -d' ' -f1)

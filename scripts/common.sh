@@ -11,6 +11,10 @@ BOARD=mt6739-lenovo-tb7305x
 MTKCLIENT_REPO=https://github.com/bkerler/mtkclient
 MTKCLIENT_COMMIT=f591dcffa90684ea6e6973c373dd06a8a0a5c640
 
+# Mesa for the GPU: build-mesa.sh applies mesa/pvr-ge8100.patch on top of this
+MESA_REPO=https://github.com/itsvic-dev/mesa
+MESA_COMMIT=67422666a47ffdcb9339e1707cadd772efd8b370
+
 ALPINE=v3.25
 ALPINE_MIRROR=${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}
 APK=$WORK/apk.static
@@ -23,3 +27,9 @@ TABLET_IP=172.16.42.1 PC_IP=172.16.42.2
 
 die() { echo "error: $*" >&2; exit 1; }
 need() { local c; for c; do command -v "$c" >/dev/null || PATH=$PATH:/usr/sbin:/sbin command -v "$c" >/dev/null || die "missing program: $c (see docs/INSTALL.md, step 1)"; done; }
+checkout() { # repo commit directory
+	[ -d "$3/.git" ] || git init -q "$3"
+	[ "$(git -C "$3" rev-parse -q --verify HEAD || true)" = "$2" ] && return 0
+	git -C "$3" fetch -q --depth 1 "$1" "$2"
+	git -C "$3" -c advice.detachedHead=false checkout -q FETCH_HEAD
+}
