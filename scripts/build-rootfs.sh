@@ -32,7 +32,7 @@ ln -sf "/usr/share/zoneinfo/$TIMEZONE" "$R/etc/localtime"; echo "$TIMEZONE" > "$
 cp -r "$ROOT"/rootfs/. "$R/"
 chmod 755 "$R/etc/init.d/usb-charge-limit" "$R/usr/local/sbin/usb-charge-limit" "$R/usr/local/sbin/usb-serial-shell"
 mkdir -p "$R/root/.ssh"; chmod 700 "$R/root" "$R/root/.ssh"; install -m600 "$KEY" "$R/root/.ssh/authorized_keys"
-mkdir -p "$R/lib/firmware"; cp "$PRIVATE"/firmware/* "$R/lib/firmware/"
+mkdir -p "$R/lib/firmware"; cp -r "$PRIVATE"/firmware/* "$R/lib/firmware/"
 aarch64-linux-gnu-gcc -Os -static -nostdlib -fno-stack-protector -o "$R/usr/local/sbin/reboot-to" "$ROOT/src/reboot-to.c"
 rm -f "$R/etc/machine-id"   # created on first boot
 

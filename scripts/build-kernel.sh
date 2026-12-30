@@ -5,7 +5,8 @@
 . "$(dirname "$0")/common.sh"
 need make bc bison flex aarch64-linux-gnu-gcc cpio python3
 [ -e "$KERNEL/.tb7305x-patched" ] || die "run scripts/fetch-sources.sh first"
-[ -s "$PRIVATE/firmware/WIFI_RAM_CODE_6755" ] && [ -s "$PRIVATE/stock-recovery.img" ] || die "run scripts/extract-firmware.sh first"
+[ -s "$PRIVATE/firmware/WIFI_RAM_CODE_6755" ] && [ -s "$PRIVATE/firmware/powervr/rogue_22.49.21.16_ddk110.fw" ] &&
+	[ -s "$PRIVATE/stock-recovery.img" ] || die "run scripts/extract-firmware.sh first"
 B=$WORK/kernel-build; mkdir -p "$B" "$OUT"
 export KBUILD_BUILD_USER=build KBUILD_BUILD_HOST=tb7305x   # do not put your user and PC names in the kernel
 km() { make -s -C "$KERNEL" O="$B" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= -j"$(nproc)" "$@"; }
@@ -34,7 +35,7 @@ mkdir -p "$R/bin" "$R/lib/firmware"
 install -m755 "$A/bin/busybox.static" "$R/bin/busybox"
 install -m755 "$ROOT/initramfs/init" "$R/init"
 aarch64-linux-gnu-gcc -Os -static -nostdlib -fno-stack-protector -o "$R/bin/reboot-to" "$ROOT/src/reboot-to.c"
-cp "$PRIVATE"/firmware/* "$R/lib/firmware/"
+cp -r "$PRIVATE"/firmware/* "$R/lib/firmware/"
 cp "$A"/lib/firmware/regulatory.db* "$R/lib/firmware/"
 chmod -R go+rX "$R"
 (cd "$R" && find . | sort | cpio -o -H newc --owner=0:0 --reproducible 2>/dev/null | gzip -9n) > "$WORK/initramfs.cpio.gz"

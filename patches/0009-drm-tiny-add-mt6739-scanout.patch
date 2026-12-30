@@ -1,0 +1,535 @@
+drm/tiny: mt6739-scanout: a KMS driver on top of the display set up by LK
+
+It replaces the helper that handed the framebuffer to simpledrm. The mode is still the one of the
+bootloader, but it takes buffers of the clients, changes the address of the first layer at the
+vertical blanking and sends events. The GPU can draw straight into what is on the screen.
+
+---
+diff --git a/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
+index 1753f81..ca0c5ab 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
+@@ -70,9 +70,9 @@
+ 	scanout@1400b000 {
+ 		compatible = "lenovo,tb7305x-lk-scanout";
+ 		reg = <0 0x1400b000 0 0x1000>, <0 0x1400a000 0 0x1000>;
++		interrupts = <GIC_SPI 202 IRQ_TYPE_LEVEL_LOW>;
+ 		width = <600>;
+ 		height = <1024>;
+-		stride = <2432>;
+ 	};
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/tiny/Kconfig b/drivers/gpu/drm/tiny/Kconfig
+index 5fef3b5..f8cedeb 100644
+--- a/drivers/gpu/drm/tiny/Kconfig
++++ b/drivers/gpu/drm/tiny/Kconfig
+@@ -24,6 +24,18 @@ config DRM_ARCPGU
+ 
+ 	  If M is selected the module will be called arcpgu.
+ 
++config DRM_MT6739_SCANOUT
++	bool "MT6739 display set up by the bootloader"
++	depends on DRM && OF
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	select DRM_CLIENT_SELECTION
++	select DRM_GEM_DMA_HELPER
++	select DRM_KMS_HELPER
++	help
++	  DRM driver for MT6739 devices with a video mode DSI panel that the
++	  bootloader (LK) leaves running. It does not set up the panel: it
++	  only shows its own frames, with page flips in the vertical blanking.
++
+ config DRM_MT6739_DBI
+ 	tristate "MediaTek MT6739 DBI display"
+ 	depends on DRM && OF
+diff --git a/drivers/gpu/drm/tiny/Makefile b/drivers/gpu/drm/tiny/Makefile
+index 74c4277..a3d94bc 100644
+--- a/drivers/gpu/drm/tiny/Makefile
++++ b/drivers/gpu/drm/tiny/Makefile
+@@ -2,6 +2,7 @@
+ 
+ obj-$(CONFIG_DRM_APPLETBDRM)		+= appletbdrm.o
+ obj-$(CONFIG_DRM_ARCPGU)		+= arcpgu.o
++obj-$(CONFIG_DRM_MT6739_SCANOUT)	+= mt6739-scanout.o
+ obj-$(CONFIG_DRM_MT6739_DBI)		+= mt6739-dbi.o
+ obj-$(CONFIG_DRM_BOCHS)			+= bochs.o
+ obj-$(CONFIG_DRM_CIRRUS_QEMU)		+= cirrus-qemu.o
+diff --git a/drivers/gpu/drm/tiny/mt6739-scanout.c b/drivers/gpu/drm/tiny/mt6739-scanout.c
+new file mode 100644
+index 0000000..ba38912
+--- /dev/null
++++ b/drivers/gpu/drm/tiny/mt6739-scanout.c
+@@ -0,0 +1,463 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Display of MT6739 as the bootloader leaves it: one video mode panel that keeps running.
++ *
++ * LK leaves OVL0 -> RDMA0 -> DSI0 running. The panel, DSI and its clocks are not touched:
++ * RDMA0 is switched to memory mode, so it reads the frame directly from memory, and every
++ * page flip changes its start address in the vertical blanking. There is no copy, so the
++ * frames drawn by the GPU go to the panel as they are.
++ *
++ * The change of RDMA0 to memory mode comes from mt6739-rdma-scanout.c by eabeukes
++ * (rufus-cuff project).
++ *
++ * DT: compatible = "lenovo,tb7305x-lk-scanout"; reg = <RDMA0>, <OVL0>; interrupts = <RDMA0>;
++ * width; height. There is no reservation for LK's video memory: LK reserves the area itself
++ * and gives the address in its /chosen tag.
++ */
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/unaligned.h>
++
++#include <drm/clients/drm_client_setup.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_fb_dma_helper.h>
++#include <drm/drm_fbdev_dma.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_managed.h>
++#include <drm/drm_modeset_helper_vtables.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_vblank.h>
++
++#define OVL_SRC_CON		0x02c
++
++#define RDMA_INT_ENABLE		0x000
++#define RDMA_INT_STATUS		0x004
++#define RDMA_INT_FRAME_END	BIT(2)
++#define RDMA_INT_UNDERFLOW	BIT(4)
++#define RDMA_GLOBAL_CON		0x010
++#define RDMA_MODE_MEMORY	BIT(1)
++#define RDMA_SIZE_CON_0		0x014
++#define RDMA_SIZE_CON_1		0x018
++#define RDMA_MEM_CON		0x024
++#define RDMA_MEM_FMT_XRGB8888	0x20
++#define RDMA_MEM_SRC_PITCH	0x02c
++#define RDMA_MEM_START_ADDR	0xf00
++
++/* struct tag_videolfb of the vendor kernel, little endian */
++#define TAG_FB_BASE		0
++#define TAG_VRAM		16
++#define TAG_NAME		20
++
++struct scanout {
++	struct drm_device drm;
++	struct drm_plane plane;
++	struct drm_crtc crtc;
++	struct drm_encoder encoder;
++	struct drm_connector connector;
++	struct drm_display_mode mode;
++	void __iomem *rdma;
++
++	/* A black frame in LK's video memory, shown when the CRTC is off. */
++	u32 idle_addr;
++	u32 idle_pitch;
++
++	/* What the next vertical blanking has to load; protected by the event lock. */
++	bool pending;
++	u32 addr;
++	u32 pitch;
++	struct drm_pending_vblank_event *event;
++
++	unsigned long underflows;
++};
++
++#define to_scanout(d) container_of(d, struct scanout, drm)
++
++static irqreturn_t scanout_irq(int irq, void *data)
++{
++	struct scanout *so = data;
++	unsigned long flags;
++	u32 status = readl(so->rdma + RDMA_INT_STATUS);
++
++	if (!status)
++		return IRQ_NONE;
++	writel(~status, so->rdma + RDMA_INT_STATUS);
++
++	if (status & RDMA_INT_UNDERFLOW)
++		so->underflows++;
++	if (!(status & RDMA_INT_FRAME_END))
++		return IRQ_HANDLED;
++
++	/* The frame is over: RDMA0 loads these registers at the start of the next one. */
++	spin_lock_irqsave(&so->drm.event_lock, flags);
++	if (so->pending) {
++		writel(so->pitch, so->rdma + RDMA_MEM_SRC_PITCH);
++		writel(so->addr, so->rdma + RDMA_MEM_START_ADDR);
++		so->pending = false;
++	}
++	spin_unlock_irqrestore(&so->drm.event_lock, flags);
++
++	drm_crtc_handle_vblank(&so->crtc);
++
++	spin_lock_irqsave(&so->drm.event_lock, flags);
++	if (so->event && !so->pending) {
++		drm_crtc_send_vblank_event(&so->crtc, so->event);
++		drm_crtc_vblank_put(&so->crtc);
++		so->event = NULL;
++	}
++	spin_unlock_irqrestore(&so->drm.event_lock, flags);
++	return IRQ_HANDLED;
++}
++
++static int scanout_enable_vblank(struct drm_crtc *crtc)
++{
++	struct scanout *so = to_scanout(crtc->dev);
++
++	writel(0, so->rdma + RDMA_INT_STATUS);
++	writel(RDMA_INT_FRAME_END | RDMA_INT_UNDERFLOW, so->rdma + RDMA_INT_ENABLE);
++	return 0;
++}
++
++static void scanout_disable_vblank(struct drm_crtc *crtc)
++{
++	writel(0, to_scanout(crtc->dev)->rdma + RDMA_INT_ENABLE);
++}
++
++static int scanout_plane_check(struct drm_plane *plane, struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
++	struct drm_crtc_state *crtc_state = NULL;
++	int ret;
++
++	if (new->crtc)
++		crtc_state = drm_atomic_get_new_crtc_state(state, new->crtc);
++	ret = drm_atomic_helper_check_plane_state(new, crtc_state, DRM_PLANE_NO_SCALING,
++						  DRM_PLANE_NO_SCALING, false, false);
++	if (ret || !new->visible)
++		return ret;
++	return new->fb->pitches[0] > 0xffff ? -EINVAL : 0;
++}
++
++static void scanout_plane_update(struct drm_plane *plane, struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
++	struct scanout *so = to_scanout(plane->dev);
++	u32 addr = so->idle_addr, pitch = so->idle_pitch;
++
++	if (new->visible) {
++		addr = drm_fb_dma_get_gem_addr(new->fb, new, 0);
++		pitch = new->fb->pitches[0];
++	}
++
++	spin_lock_irq(&so->drm.event_lock);
++	so->addr = addr;
++	so->pitch = pitch;
++	so->pending = true;
++	spin_unlock_irq(&so->drm.event_lock);
++}
++
++static const struct drm_plane_helper_funcs scanout_plane_helper_funcs = {
++	.atomic_check = scanout_plane_check,
++	.atomic_update = scanout_plane_update,
++};
++
++static const struct drm_plane_funcs scanout_plane_funcs = {
++	.update_plane = drm_atomic_helper_update_plane,
++	.disable_plane = drm_atomic_helper_disable_plane,
++	.destroy = drm_plane_cleanup,
++	.reset = drm_atomic_helper_plane_reset,
++	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++};
++
++static void scanout_crtc_flush(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	struct scanout *so = to_scanout(crtc->dev);
++	struct drm_pending_vblank_event *event = crtc->state->event;
++
++	if (!event)
++		return;
++	crtc->state->event = NULL;
++
++	spin_lock_irq(&crtc->dev->event_lock);
++	if (crtc->state->active && !drm_crtc_vblank_get(crtc))
++		so->event = event;
++	else
++		drm_crtc_send_vblank_event(crtc, event);
++	spin_unlock_irq(&crtc->dev->event_lock);
++}
++
++static void scanout_crtc_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	drm_crtc_vblank_on(crtc);
++}
++
++static void scanout_crtc_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
++{
++	struct scanout *so = to_scanout(crtc->dev);
++
++	/* The panel keeps running: give it a black frame that is never freed. */
++	drm_crtc_wait_one_vblank(crtc);
++	drm_crtc_vblank_off(crtc);
++
++	spin_lock_irq(&crtc->dev->event_lock);
++	so->pending = false;
++	writel(so->idle_pitch, so->rdma + RDMA_MEM_SRC_PITCH);
++	writel(so->idle_addr, so->rdma + RDMA_MEM_START_ADDR);
++	if (so->event) {
++		drm_crtc_send_vblank_event(crtc, so->event);
++		so->event = NULL;
++	}
++	if (crtc->state->event) {
++		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		crtc->state->event = NULL;
++	}
++	spin_unlock_irq(&crtc->dev->event_lock);
++	/* The old frame may be freed after this: wait until it is no longer read. */
++	msleep(20);
++}
++
++static const struct drm_crtc_helper_funcs scanout_crtc_helper_funcs = {
++	.atomic_flush = scanout_crtc_flush,
++	.atomic_enable = scanout_crtc_enable,
++	.atomic_disable = scanout_crtc_disable,
++};
++
++static const struct drm_crtc_funcs scanout_crtc_funcs = {
++	.set_config = drm_atomic_helper_set_config,
++	.page_flip = drm_atomic_helper_page_flip,
++	.destroy = drm_crtc_cleanup,
++	.reset = drm_atomic_helper_crtc_reset,
++	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
++	.enable_vblank = scanout_enable_vblank,
++	.disable_vblank = scanout_disable_vblank,
++};
++
++static int scanout_get_modes(struct drm_connector *connector)
++{
++	return drm_connector_helper_get_modes_fixed(connector, &to_scanout(connector->dev)->mode);
++}
++
++static const struct drm_connector_helper_funcs scanout_connector_helper_funcs = {
++	.get_modes = scanout_get_modes,
++};
++
++static const struct drm_connector_funcs scanout_connector_funcs = {
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.destroy = drm_connector_cleanup,
++	.reset = drm_atomic_helper_connector_reset,
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++static const struct drm_mode_config_funcs scanout_mode_config_funcs = {
++	.fb_create = drm_gem_fb_create,
++	.atomic_check = drm_atomic_helper_check,
++	.atomic_commit = drm_atomic_helper_commit,
++};
++
++DEFINE_DRM_GEM_DMA_FOPS(scanout_fops);
++
++static const struct drm_driver scanout_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.fops = &scanout_fops,
++	DRM_GEM_DMA_DRIVER_OPS,
++	DRM_FBDEV_DMA_DRIVER_OPS,
++	.name = "mt6739-scanout",
++	.desc = "MT6739 display set up by the bootloader",
++	.major = 1,
++};
++
++static int scanout_modeset_init(struct scanout *so, u32 width, u32 height)
++{
++	static const u32 formats[] = { DRM_FORMAT_XRGB8888 };
++	struct drm_device *drm = &so->drm;
++	int ret;
++
++	ret = drmm_mode_config_init(drm);
++	if (ret)
++		return ret;
++	drm->mode_config.min_width = width;
++	drm->mode_config.max_width = width;
++	drm->mode_config.min_height = height;
++	drm->mode_config.max_height = 2 * height;
++	drm->mode_config.preferred_depth = 24;
++	drm->mode_config.funcs = &scanout_mode_config_funcs;
++
++	/* The real timing belongs to LK: only the size matters here. */
++	so->mode = (struct drm_display_mode){ DRM_SIMPLE_MODE(width, height, 0, 0) };
++
++	ret = drm_universal_plane_init(drm, &so->plane, 1, &scanout_plane_funcs, formats,
++				       ARRAY_SIZE(formats), NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
++	if (ret)
++		return ret;
++	drm_plane_helper_add(&so->plane, &scanout_plane_helper_funcs);
++
++	ret = drm_crtc_init_with_planes(drm, &so->crtc, &so->plane, NULL, &scanout_crtc_funcs,
++					NULL);
++	if (ret)
++		return ret;
++	drm_crtc_helper_add(&so->crtc, &scanout_crtc_helper_funcs);
++
++	ret = drm_simple_encoder_init(drm, &so->encoder, DRM_MODE_ENCODER_DSI);
++	if (ret)
++		return ret;
++	so->encoder.possible_crtcs = drm_crtc_mask(&so->crtc);
++
++	ret = drm_connector_init(drm, &so->connector, &scanout_connector_funcs,
++				 DRM_MODE_CONNECTOR_DSI);
++	if (ret)
++		return ret;
++	drm_connector_helper_add(&so->connector, &scanout_connector_helper_funcs);
++	ret = drm_connector_attach_encoder(&so->connector, &so->encoder);
++	if (ret)
++		return ret;
++
++	ret = drm_vblank_init(drm, 1);
++	if (ret)
++		return ret;
++	drm_mode_config_reset(drm);
++	return 0;
++}
++
++static int scanout_find_vram(struct device *dev, u64 *base, u32 *size)
++{
++	const char *name = "?";
++	u32 hi, lo;
++	const u8 *tag;
++	int len;
++
++	tag = of_get_property(of_chosen, "atag,videolfb", &len);
++	if (tag && len > TAG_NAME) {
++		*base = get_unaligned_le64(tag + TAG_FB_BASE);
++		*size = get_unaligned_le32(tag + TAG_VRAM);
++		if (strnlen(tag + TAG_NAME, len - TAG_NAME) < len - TAG_NAME)
++			name = tag + TAG_NAME;
++		dev_info(dev, "LK panel %s, vram %#llx + %#x\n", name, *base, *size);
++		return 0;
++	}
++
++	/*
++	 * Separate properties: the stock DTB ships them with placeholder values, ours does
++	 * not, so when they exist here LK wrote them.
++	 */
++	if (of_property_read_u32(of_chosen, "atag,videolfb-fb_base_h", &hi) ||
++	    of_property_read_u32(of_chosen, "atag,videolfb-fb_base_l", &lo) ||
++	    of_property_read_u32(of_chosen, "atag,videolfb-vramSize", size))
++		return -ENODEV;
++	*base = (u64)hi << 32 | lo;
++	dev_info(dev, "LK vram %#llx + %#x (separate tags)\n", *base, *size);
++	return 0;
++}
++
++static int scanout_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	void __iomem *rdma, *ovl, *black;
++	u32 vram, frame, width, height;
++	struct scanout *so;
++	int irq, ret;
++	u64 base;
++
++	if (of_property_read_u32(dev->of_node, "width", &width) ||
++	    of_property_read_u32(dev->of_node, "height", &height))
++		return dev_err_probe(dev, -EINVAL, "missing geometry\n");
++
++	rdma = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(rdma))
++		return PTR_ERR(rdma);
++	ovl = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(ovl))
++		return PTR_ERR(ovl);
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	ret = scanout_find_vram(dev, &base, &vram);
++	if (ret)
++		return dev_err_probe(dev, ret, "no framebuffer tag from LK\n");
++	frame = width * 4 * height;
++	if (!base || upper_32_bits(base) || vram < frame)
++		return dev_err_probe(dev, -EINVAL, "unusable vram\n");
++
++	/* RDMA fetches exactly what LK programmed: never scan with a different geometry. */
++	if ((readl(rdma + RDMA_SIZE_CON_0) & 0xfff) != width ||
++	    (readl(rdma + RDMA_SIZE_CON_1) & 0xfffff) != height)
++		return dev_err_probe(dev, -EINVAL, "LK's mode is not %ux%u, display left alone\n",
++				     width, height);
++
++	so = devm_drm_dev_alloc(dev, &scanout_driver, struct scanout, drm);
++	if (IS_ERR(so))
++		return PTR_ERR(so);
++	so->rdma = rdma;
++	so->idle_addr = lower_32_bits(base);
++	so->idle_pitch = width * 4;
++	platform_set_drvdata(pdev, so);
++
++	black = devm_ioremap_wc(dev, base, frame);
++	if (!black)
++		return -ENOMEM;
++	memset_io(black, 0, frame);
++
++	ret = scanout_modeset_init(so, width, height);
++	if (ret)
++		return ret;
++
++	writel(0, rdma + RDMA_INT_ENABLE);
++	writel(0, rdma + RDMA_INT_STATUS);
++	ret = devm_request_irq(dev, irq, scanout_irq, 0, "mt6739-scanout", so);
++	if (ret)
++		return dev_err_probe(dev, ret, "interrupt\n");
++
++	writel(0, ovl + OVL_SRC_CON);
++	writel(so->idle_addr, rdma + RDMA_MEM_START_ADDR);
++	writel(so->idle_pitch, rdma + RDMA_MEM_SRC_PITCH);
++	writel(RDMA_MEM_FMT_XRGB8888, rdma + RDMA_MEM_CON);
++	writel(readl(rdma + RDMA_GLOBAL_CON) | RDMA_MODE_MEMORY, rdma + RDMA_GLOBAL_CON);
++
++	ret = drm_dev_register(&so->drm, 0);
++	if (ret)
++		return ret;
++	drm_client_setup(&so->drm, NULL);
++	return 0;
++}
++
++static void scanout_shutdown(struct platform_device *pdev)
++{
++	struct scanout *so = platform_get_drvdata(pdev);
++
++	if (so)
++		drm_atomic_helper_shutdown(&so->drm);
++}
++
++static const struct of_device_id scanout_of_match[] = {
++	{ .compatible = "lenovo,tb7305x-lk-scanout" },
++	{ }
++};
++
++static struct platform_driver scanout_platform_driver = {
++	.probe = scanout_probe,
++	.shutdown = scanout_shutdown,
++	.driver = {
++		.name = "mt6739-scanout",
++		.of_match_table = scanout_of_match,
++		/* The panel cannot be started again without LK. */
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(scanout_platform_driver);
++
++MODULE_DESCRIPTION("MT6739 display set up by the bootloader");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0dc51b7..cdc3ff1 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -11,4 +11,3 @@ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
+-obj-$(CONFIG_ARCH_MEDIATEK) += mt6739-lk-scanout.o

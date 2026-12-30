@@ -5,7 +5,8 @@
 | Function | Part | Connection |
 |---|---|---|
 | SoC | MediaTek MT8765WB (MT6739 family, hw code `0x699`), 4× Cortex-A53 | |
-| GPU | PowerVR GE8100, BVNC 22.49.21.16 | |
+| GPU | PowerVR GE8100, BVNC 22.49.21.16, 570 MHz | [notes](GPU.md) |
+| H.264 decoder | at `0x17040000` | |
 | RAM / eMMC | 1 GB / 16 GB | |
 | PMIC, RTC, audio codec | MediaTek MT6357 | PWRAP |
 | Display | 7" 600×1024, JD9364 controller | MIPI-DSI, video mode |
@@ -51,6 +52,28 @@
 - Tested: each step, 9225 random changes under load, 6 minutes at full load with no errors. The
   highest temperature was 72 °C, out of a wall mount.
 - Temperature in 1/1000 °C: `cat /sys/class/thermal/thermal_zone0/temp`.
+
+## Display
+
+The bootloader sets up panel and timings. `mt6739-scanout` keeps them, changes only the address of the
+first layer at the vertical blanking (about 58.8 Hz) and sends page flip events. One mode, one plane,
+XRGB8888. The console works on top of it.
+
+## H.264 decoder
+
+A stateful V4L2 decoder (`mt6739-vdec`), NV12 or tiled MM21 output; FFmpeg calls it `h264_v4l2m2m`.
+It needs no firmware. The node number can change: look for the name in
+`/sys/class/video4linux/*/name`, because the cameras are there too.
+
+- Baseline, Main and High, 8 bit 4:2:0, from 64×64 to 1920×1088, with frames, fields and MBAFF.
+- 171 of the 175 JVT conformance streams that were tried come out identical to the reference. The
+  other four use FMO/ASO or SP slices, which it does not do. It says nothing about them: no pictures,
+  or wrong ones.
+- 1080p: about 48 pictures per second, copy to memory included.
+- Also tested: damaged streams, seeking, four streams at once, programs killed while decoding.
+- FFmpeg 9.1 sometimes stops with `Assertion pkt failed` at the end of a file: its wrapper seems to
+  hold back the last packet. A simple V4L2 program does not have this problem.
+- 64 MB of memory are set aside for it (CMA); the system uses them when the decoder does not.
 
 ## Speaker
 

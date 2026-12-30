@@ -1,0 +1,639 @@
+drm/imagination: use the DDK 1.10 firmware of the TB-7305X
+
+The port talks to the DDK 1.9 firmware of another tablet. The one on this tablet is DDK 1.10: other
+structures, other command numbers and the init structure at a fixed address. The names stay "ddk19".
+This replaces the support for 1.9. Also: load of the GPU in debugfs.
+
+---
+diff --git a/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
+index ca0c5ab..9f12d2b 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
+@@ -366,6 +366,10 @@
+ 	status = "okay";
+ };
+ 
++&gpu {
++	status = "okay";
++};
++
+ &ap_i2c0 {
+ 	clock-frequency = <400000>;
+ 	status = "okay";
+diff --git a/drivers/gpu/drm/imagination/pvr_ddk19.c b/drivers/gpu/drm/imagination/pvr_ddk19.c
+index 0fb7157..aba2621 100644
+--- a/drivers/gpu/drm/imagination/pvr_ddk19.c
++++ b/drivers/gpu/drm/imagination/pvr_ddk19.c
+@@ -81,6 +81,7 @@ struct pvr_ddk19 {
+ 	struct pvr_fw_object *hwrinfobuf_obj;
+ 	u8 *hwrinfobuf;
+ 	struct pvr_fw_object *gpu_util_obj;
++	const u8 *gpu_util;
+ 	struct pvr_fw_object *runtime_cfg_obj;
+ 	struct pvr_fw_object *hwperf_ctl_obj;
+ 
+@@ -175,7 +176,7 @@ char *pvr_ddk19_firmware_filename(struct pvr_device *pvr_dev)
+ {
+ 	struct pvr_gpu_id *gpu_id = &pvr_dev->gpu_id;
+ 
+-	return kasprintf(GFP_KERNEL, "powervr/rogue_%d.%d.%d.%d_ddk19.fw",
++	return kasprintf(GFP_KERNEL, "powervr/rogue_%d.%d.%d.%d_ddk110.fw",
+ 			 gpu_id->b, gpu_id->v, gpu_id->n, gpu_id->c);
+ }
+ 
+@@ -481,9 +482,14 @@ static int pvr_ddk19_create_structures(struct pvr_device *pvr_dev)
+ 	void *ptr;
+ 	int err;
+ 
+-	init = pvr_ddk19_alloc(pvr_dev, sizeof(*init), &ddk19->init_obj, NULL);
+-	if (IS_ERR(init))
++	init = pvr_fw_object_create_and_map_offset(pvr_dev, DDK19_MIPSFW_INIT_OFFSET, sizeof(*init),
++						   PVR_BO_FW_FLAGS_DEVICE_UNCACHED, NULL, NULL,
++						   &ddk19->init_obj);
++	if (IS_ERR(init)) {
++		ddk19->init_obj = NULL;
+ 		return PTR_ERR(init);
++	}
++	memset(init, 0, sizeof(*init));
+ 	ddk19->init = init;
+ 
+ 	ddk19->power_sync = pvr_ddk19_alloc(pvr_dev, sizeof(u32), &ddk19->power_sync_obj,
+@@ -506,7 +512,8 @@ static int pvr_ddk19_create_structures(struct pvr_device *pvr_dev)
+ 		ptr = os_config;
+ 		goto err_alloc;
+ 	}
+-	os_config->config_flags = DDK19_INICFG_HWR_EN;
++	os_config->config_flags = DDK19_INICFG_HWR_EN | DDK19_INICFG_USE_EXTENDED;
++	os_config->config_flags_ext = DDK19_INICFG_EXT_TRACEBUF_FIELD;
+ 	os_config->power_sync = power_sync_fw_addr;
+ 
+ 	ddk19->fault_page = dma_alloc_coherent(drm_dev->dev, SZ_4K, &ddk19->fault_page_dma,
+@@ -552,11 +559,14 @@ static int pvr_ddk19_create_structures(struct pvr_device *pvr_dev)
+ 	if (IS_ERR(ptr))
+ 		goto err_alloc;
+ 	ddk19->hwrinfobuf = ptr;
++	os_config->tracebuf_ctl = init->tracebuf_ctl;
++	os_config->hwrinfobuf_ctl = init->hwrinfobuf_ctl;
+ 
+ 	ptr = pvr_ddk19_alloc(pvr_dev, DDK19_GPU_UTIL_FWCB_SIZE, &ddk19->gpu_util_obj,
+ 			      &init->gpu_util_fwcb_ctl);
+ 	if (IS_ERR(ptr))
+ 		goto err_alloc;
++	ddk19->gpu_util = ptr;
+ 	*(u64 *)(ptr + DDK19_GPU_UTIL_FWCB_LAST_WORD) =
+ 		(ktime_get_ns() & ~3ull) | DDK19_GPU_UTIL_STATE_IDLE;
+ 
+@@ -690,6 +700,19 @@ static int pvr_ddk19_kccb_send(struct pvr_device *pvr_dev, struct ddk19_fwif_kcc
+ 	return 0;
+ }
+ 
++static int pvr_ddk19_send_os_config(struct pvr_device *pvr_dev)
++{
++	struct ddk19_fwif_kccb_cmd cmd = {
++		.cmd_type = DDK19_KCCB_CMD_OS_CFG_INIT,
++		.dm = DDK19_DM_GP,
++	};
++
++	pvr_fw_object_get_fw_addr(pvr_dev->ddk19->os_config_obj,
++				  &cmd.data.os_cfg_init.os_config_fw_addr);
++
++	return pvr_ddk19_kccb_send(pvr_dev, &cmd);
++}
++
+ static bool pvr_ddk19_kccb_is_idle(struct pvr_device *pvr_dev)
+ {
+ 	struct ddk19_fwif_ccb_ctl *ctl = pvr_dev->ddk19->kccb_ctl;
+@@ -816,8 +839,7 @@ static int pvr_ddk19_kccb_send_active(struct pvr_device *pvr_dev,
+ }
+ 
+ int pvr_ddk19_free_list_grow_update(struct pvr_device *pvr_dev,
+-				    const struct rogue_fwif_freelist_gs_data *resp,
+-				    u32 oom_ready_limit)
++				    const struct rogue_fwif_freelist_gs_data *resp)
+ {
+ 	struct ddk19_fwif_kccb_cmd cmd = {
+ 		.cmd_type = DDK19_KCCB_CMD_FREELIST_GROW_UPDATE,
+@@ -827,7 +849,6 @@ int pvr_ddk19_free_list_grow_update(struct pvr_device *pvr_dev,
+ 			.delta_pages = resp->delta_pages,
+ 			.new_pages = resp->new_pages,
+ 			.ready_pages = resp->ready_pages,
+-			.oom_ready_limit = oom_ready_limit,
+ 		},
+ 	};
+ 
+@@ -1073,7 +1094,6 @@ void pvr_ddk19_free_list_init(void *dst, u64 dev_addr, u32 max_pages, u32 curren
+ 	fl->current_pages = current_pages;
+ 	fl->freelist_id = id;
+ 	fl->ready_pages = ready_pages;
+-	fl->oom_ready_limit = ready_pages;
+ }
+ 
+ void pvr_ddk19_free_list_reset(void *fw_data)
+@@ -1499,6 +1519,7 @@ static int pvr_ddk19_state_show(struct seq_file *m, void *data)
+ 	struct ddk19_fwif_tracebuf *tb = ddk19->tracebuf;
+ 	struct ddk19_fwif_assertbuf *ab = &tb->trace_buf[0].assert_buf;
+ 	u32 ptr = READ_ONCE(tb->trace_buf[0].trace_pointer);
++	const u64 *util;
+ 
+ 	seq_printf(m, "pow_state %u\nkccb %u/%u\nfwccb %u/%u\nkccb_cmds_executed %u\n",
+ 		   READ_ONCE(tb->pow_state), READ_ONCE(ddk19->kccb_ctl->read_offset),
+@@ -1506,6 +1527,9 @@ static int pvr_ddk19_state_show(struct seq_file *m, void *data)
+ 		   READ_ONCE(ddk19->fwccb_ctl->write_offset), READ_ONCE(tb->kccb_cmds_executed));
+ 	seq_printf(m, "interrupts %u\nhwr_counter %u\ntrace_pointer %u\n",
+ 		   READ_ONCE(tb->interrupt_count[0]), READ_ONCE(tb->hwr_counter), ptr);
++	util = (const u64 *)(ddk19->gpu_util + DDK19_GPU_UTIL_FWCB_LAST_WORD);
++	seq_printf(m, "util last %llu active_low %llu idle %llu active_high %llu\n",
++		   READ_ONCE(util[0]), READ_ONCE(util[1]), READ_ONCE(util[2]), READ_ONCE(util[3]));
+ 	if (ab->path[0] || ab->info[0])
+ 		seq_printf(m, "assert %.200s:%u: %.200s\n", ab->path, ab->line_num, ab->info);
+ 	for (u32 i = 0; i < DDK19_HWRINFO_COUNT; i++) {
+@@ -1712,6 +1736,16 @@ int pvr_ddk19_fw_init(struct pvr_device *pvr_dev)
+ 		 cc->ddk_version >> 16, cc->ddk_version & 0xffff, cc->ddk_build, cc->fw_bvnc.v,
+ 		 (cc->fw_bvnc.bnc >> 16) & 0xffff, cc->fw_bvnc.bnc & 0xffff);
+ 
++	err = pvr_ddk19_send_os_config(pvr_dev);
++	if (!err)
++		err = pvr_ddk19_sync_powered(pvr_dev);
++	if (err) {
++		drm_err(drm_dev, "ddk19: firmware does not answer (%d)\n", err);
++		pvr_ddk19_dump_state(pvr_dev);
++		pvr_fw_stop(pvr_dev);
++		goto err_destroy_structures;
++	}
++
+ 	WRITE_ONCE(fw_dev->initialised, true);
+ 
+ 	return 0;
+diff --git a/drivers/gpu/drm/imagination/pvr_ddk19.h b/drivers/gpu/drm/imagination/pvr_ddk19.h
+index 81bd708..da92256 100644
+--- a/drivers/gpu/drm/imagination/pvr_ddk19.h
++++ b/drivers/gpu/drm/imagination/pvr_ddk19.h
+@@ -53,8 +53,7 @@ void pvr_ddk19_free_list_init(void *dst, u64 dev_addr, u32 max_pages, u32 curren
+ 			      u32 grow_pages, u32 ready_pages, u32 id);
+ void pvr_ddk19_free_list_reset(void *fw_data);
+ int pvr_ddk19_free_list_grow_update(struct pvr_device *pvr_dev,
+-				    const struct rogue_fwif_freelist_gs_data *resp,
+-				    u32 oom_ready_limit);
++				    const struct rogue_fwif_freelist_gs_data *resp);
+ int pvr_ddk19_free_lists_reconstruction_update(struct pvr_device *pvr_dev,
+ 					       const struct rogue_fwif_freelists_reconstruction_data *resp);
+ int pvr_ddk19_hwrt_common_init(struct pvr_hwrt_dataset *hwrt, u64 vheap_table_dev_addr);
+diff --git a/drivers/gpu/drm/imagination/pvr_ddk19_fwif.h b/drivers/gpu/drm/imagination/pvr_ddk19_fwif.h
+index b586887..7f9a4b9 100644
+--- a/drivers/gpu/drm/imagination/pvr_ddk19_fwif.h
++++ b/drivers/gpu/drm/imagination/pvr_ddk19_fwif.h
+@@ -10,16 +10,21 @@
+ #include <linux/stddef.h>
+ #include <linux/types.h>
+ 
+-/* Firmware interface of the DDK 1.9 (m1.9ED4893595) MIPS firmware, as laid out by that firmware. */
++/*
++ * Firmware interface of the DDK 1.10 (m1.10ED5051533) MIPS firmware of the Lenovo TB-7305X, as laid
++ * out by that firmware. It started as the one of DDK 1.9 (m1.9ED4893595), hence the names.
++ */
+ 
+-#define DDK19_MIPSFW_CODE_NUMPAGES 42
+-#define DDK19_MIPSFW_DATA_NUMPAGES 17
++#define DDK19_MIPSFW_CODE_NUMPAGES 40
++#define DDK19_MIPSFW_DATA_NUMPAGES 7
+ #define DDK19_MIPSFW_CODE_VIRTUAL_BASE 0xC0000000
+ #define DDK19_MIPSFW_DATA_VIRTUAL_BASE \
+ 	(DDK19_MIPSFW_CODE_VIRTUAL_BASE + (DDK19_MIPSFW_CODE_NUMPAGES + 2) * SZ_4K)
+ #define DDK19_MIPSFW_STACK_VIRTUAL_BASE 0xCF600000
+ #define DDK19_MIPSFW_HEAP_LOG2_SIZE 25
+ #define DDK19_MIPSFW_PT_SIZE SZ_32K
++/* 1.10 looks for the init structure here, in the last 64 KiB of the heap. */
++#define DDK19_MIPSFW_INIT_OFFSET (BIT(DDK19_MIPSFW_HEAP_LOG2_SIZE) - SZ_64K)
+ 
+ #define DDK19_MIPSFW_BOOTLDR_REGS_BASE 0
+ #define DDK19_MIPSFW_BOOTLDR_PT_BASE 1
+@@ -37,7 +42,12 @@
+ #define DDK19_LOG_TYPE_GROUP_HWR 0x00000400
+ #define DDK19_TRACE_BUFFER_SIZE (400 * 30)
+ 
++#define DDK19_INICFG_USE_EXTENDED BIT(5)
+ #define DDK19_INICFG_HWR_EN BIT(8)
++#define DDK19_INICFG_EXT_TRACEBUF_FIELD BIT(5)
++
++/* 1.10 marks every command type with this. */
++#define DDK19_CMD_MAGIC (0x2ABCu << 16)
+ 
+ #define DDK19_COMPCHECKS_LAYOUT_VERSION 2
+ #define DDK19_COMPCHECKS_BVNC_V_LEN_MAX 7
+@@ -65,18 +75,19 @@
+ #define DDK19_DM_3D 3
+ #define DDK19_DM_CDM 4
+ 
+-#define DDK19_KCCB_CMD_KICK 101
+-#define DDK19_KCCB_CMD_MMUCACHE 102
+-#define DDK19_KCCB_CMD_SYNC 107
+-#define DDK19_KCCB_CMD_CLEANUP 109
+-#define DDK19_KCCB_CMD_POW 110
+-#define DDK19_KCCB_CMD_FREELIST_GROW_UPDATE 117
+-#define DDK19_KCCB_CMD_FREELISTS_RECONSTRUCTION_UPDATE 119
+-#define DDK19_KCCB_CMD_HEALTH_CHECK 120
++#define DDK19_KCCB_CMD_KICK (101 | DDK19_CMD_MAGIC)
++#define DDK19_KCCB_CMD_MMUCACHE (102 | DDK19_CMD_MAGIC)
++#define DDK19_KCCB_CMD_SYNC (107 | DDK19_CMD_MAGIC)
++#define DDK19_KCCB_CMD_CLEANUP (109 | DDK19_CMD_MAGIC)
++#define DDK19_KCCB_CMD_POW (110 | DDK19_CMD_MAGIC)
++#define DDK19_KCCB_CMD_FREELIST_GROW_UPDATE (117 | DDK19_CMD_MAGIC)
++#define DDK19_KCCB_CMD_FREELISTS_RECONSTRUCTION_UPDATE (119 | DDK19_CMD_MAGIC)
++#define DDK19_KCCB_CMD_HEALTH_CHECK (120 | DDK19_CMD_MAGIC)
++#define DDK19_KCCB_CMD_OS_CFG_INIT (138 | DDK19_CMD_MAGIC)
+ 
+-#define DDK19_FWCCB_CMD_FREELIST_GROW 103
+-#define DDK19_FWCCB_CMD_FREELISTS_RECONSTRUCTION 104
+-#define DDK19_FWCCB_CMD_CONTEXT_RESET_NOTIFICATION 105
++#define DDK19_FWCCB_CMD_FREELIST_GROW (103 | DDK19_CMD_MAGIC)
++#define DDK19_FWCCB_CMD_FREELISTS_RECONSTRUCTION (104 | DDK19_CMD_MAGIC)
++#define DDK19_FWCCB_CMD_CONTEXT_RESET_NOTIFICATION (105 | DDK19_CMD_MAGIC)
+ 
+ #define DDK19_MAX_FREELISTS_TO_RECONSTRUCT 4
+ 
+@@ -87,7 +98,7 @@
+ #define DDK19_CLEANUP_RUN BIT(0)
+ #define DDK19_CLEANUP_BUSY BIT(1)
+ 
+-#define DDK19_CCB_TYPE_TASK BIT(31)
++#define DDK19_CCB_TYPE_TASK (BIT(15) | DDK19_CMD_MAGIC)
+ #define DDK19_CCB_CMD_TYPE_TA (201 | DDK19_CCB_TYPE_TASK)
+ #define DDK19_CCB_CMD_TYPE_3D (202 | DDK19_CCB_TYPE_TASK)
+ #define DDK19_CCB_CMD_TYPE_CDM (203 | DDK19_CCB_TYPE_TASK)
+@@ -95,12 +106,12 @@
+ #define DDK19_CCB_CMD_TYPE_3D_PR (206 | DDK19_CCB_TYPE_TASK)
+ #define DDK19_CCB_CMD_TYPE_NULL (207 | DDK19_CCB_TYPE_TASK)
+ #define DDK19_CCB_CMD_TYPE_TQ_TDM (212 | DDK19_CCB_TYPE_TASK)
+-#define DDK19_CCB_CMD_TYPE_FENCE 213
+-#define DDK19_CCB_CMD_TYPE_UPDATE 214
+-#define DDK19_CCB_CMD_TYPE_RMW_UPDATE 215
+-#define DDK19_CCB_CMD_TYPE_FENCE_PR 216
+-#define DDK19_CCB_CMD_TYPE_PRIORITY 217
+-#define DDK19_CCB_CMD_TYPE_PADDING 221
++#define DDK19_CCB_CMD_TYPE_FENCE (213 | DDK19_CMD_MAGIC)
++#define DDK19_CCB_CMD_TYPE_UPDATE (214 | DDK19_CMD_MAGIC)
++#define DDK19_CCB_CMD_TYPE_RMW_UPDATE (215 | DDK19_CMD_MAGIC)
++#define DDK19_CCB_CMD_TYPE_FENCE_PR (216 | DDK19_CMD_MAGIC)
++#define DDK19_CCB_CMD_TYPE_PRIORITY (217 | DDK19_CMD_MAGIC)
++#define DDK19_CCB_CMD_TYPE_PADDING (221 | DDK19_CMD_MAGIC)
+ 
+ #define DDK19_POW_STATE_OFF 0
+ #define DDK19_POW_STATE_ON 1
+@@ -129,6 +140,10 @@ struct ddk19_fwif_os_config {
+ 	u32 config_flags;
+ 	u32 power_sync;
+ 	u32 config_flags_ext;
++	u32 tracebuf_ctl;
++	u32 hwrinfobuf_ctl;
++	u32 guest_tracebuf_ctl;
++	u32 guest_hwrinfobuf_ctl;
+ };
+ 
+ struct ddk19_fwif_compchecks_bvnc {
+@@ -175,12 +190,10 @@ struct ddk19_fwif_init {
+ 	u32 fwccb;
+ 	u32 padding1;
+ 	struct ddk19_fwif_sigbuf_ctl sigbuf_ctl[7];
+-	u32 enable_logging;
+ 	u32 breakpoint_temps;
+ 	u32 breakpoint_shareds;
+ 	u32 hwr_debug_dump_limit;
+ 	u32 bif_tiling_mode;
+-	u32 padding2;
+ 	struct {
+ 		u64 base;
+ 		u64 len;
+@@ -188,11 +201,17 @@ struct ddk19_fwif_init {
+ 	} bif_tiling_cfg[4];
+ 	u32 runtime_cfg;
+ 	u32 tracebuf_ctl;
++	u32 tbi_buf;
++	u32 padding2;
+ 	u64 hwperf_filter;
+ 	u32 hwrinfobuf_ctl;
+ 	u32 gpu_util_fwcb_ctl;
+ 	u32 reg_cfg;
+ 	u32 hwperf_ctl;
++	struct {
++		u32 buffer;
++		u32 size_in_dwords;
++	} counter_dump_ctl;
+ 	u32 align_checks;
+ 	u32 initial_core_clock_speed;
+ 	u32 active_pm_latency_ms;
+@@ -295,7 +314,6 @@ struct ddk19_fwif_kccb_cmd {
+ 			u32 client_woff_update;
+ 			u32 num_cleanup_ctl;
+ 			u32 cleanup_ctl_fw_addr[4];
+-			u32 workload_data_fw_addr;
+ 			u32 work_est_cmd_header_offset;
+ 		} kick;
+ 		struct {
+@@ -308,12 +326,14 @@ struct ddk19_fwif_kccb_cmd {
+ 			u32 delta_pages;
+ 			u32 new_pages;
+ 			u32 ready_pages;
+-			u32 oom_ready_limit;
+ 		} freelist_gs;
+ 		struct {
+ 			u32 freelist_count;
+ 			u32 freelist_ids[DDK19_MAX_FREELISTS_TO_RECONSTRUCT];
+ 		} freelists_reconstruction;
++		struct {
++			u32 os_config_fw_addr;
++		} os_cfg_init;
+ 		u8 raw[136];
+ 	} data;
+ };
+@@ -323,8 +343,6 @@ struct ddk19_fwif_ccb_cmd_header {
+ 	u32 cmd_size;
+ 	u32 ext_job_ref;
+ 	u32 int_job_ref;
+-	u32 workload_data_fw_addr;
+-	u32 padding;
+ 	u64 work_est_return_data_index;
+ 	u64 work_est_deadline_us;
+ 	u64 work_est_cycles_prediction;
+@@ -338,6 +356,7 @@ struct ddk19_fwif_fwcommoncontext {
+ 	u32 ccb_meta_dma_fw_addr;
+ 	u32 padding0;
+ 	u32 waiting_node[2];
++	u32 last_failed_ufo[2];
+ 	u32 run_node[2];
+ 	u32 fw_mem_context_fw_addr;
+ 	u32 padding1;
+@@ -347,7 +366,6 @@ struct ddk19_fwif_fwcommoncontext {
+ 	u32 flags;
+ 	u32 priority;
+ 	u32 priority_seq_num;
+-	u64 mcu_fence_addr;
+ 	u32 server_common_context_id;
+ 	u32 pid;
+ 	u32 stats_pending;
+@@ -380,8 +398,12 @@ struct ddk19_fwif_cmd_compute {
+ 	u64 cdm_terminate_pds1;
+ 	u64 cdm_resume_pds0;
+ 	u64 cdm_resume_pds1;
++	u64 pds_max_temp;
++	u64 pds_min_attr;
+ 	u32 flags;
+ 	u32 max_deadline_ms;
++	u32 frame_num;
++	u32 padding;
+ };
+ 
+ struct ddk19_fwif_cmd_ta {
+@@ -398,6 +420,8 @@ struct ddk19_fwif_cmd_ta {
+ 	u64 tpu_yuv_csc_coefficients;
+ 	u64 tpu;
+ 	u64 tpu_arrays_vdm;
++	u32 usc_g4;
++	u32 padding2;
+ 	u64 vdm_context_state_base_addr;
+ 	u64 ta_context_state_base_addr;
+ 	struct {
+@@ -460,6 +484,7 @@ struct ddk19_fwif_cmd_3d {
+ 	u64 pds_pr_bgnd[4];
+ 	u64 blackpearl_fix;
+ 	u64 isp_dummy_stencil_store_base;
++	u64 usc_g5;
+ 	u32 flags;
+ 	u32 frame_num;
+ 	u32 hwrt_data_fw_addr;
+@@ -510,8 +535,6 @@ struct ddk19_fwif_freelist {
+ 	u32 freelist_id;
+ 	u32 grow_pending;
+ 	u32 ready_pages;
+-	u32 oom_ready_limit;
+-	u32 padding;
+ };
+ 
+ struct ddk19_fwif_render_target {
+@@ -603,131 +626,100 @@ struct ddk19_fwif_fwccb_cmd {
+ 
+ #define DDK19_CHECK(type, member, offset) static_assert(offsetof(type, member) == (offset))
+ 
+-static_assert(sizeof(struct ddk19_fwif_kccb_cmd) == DDK19_KCCB_CMD_SIZE);
+-DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data, 8);
+-DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data.mmu_cache.sync_update_val, 20);
+-static_assert(sizeof(struct ddk19_fwif_fwccb_cmd) == DDK19_FWCCB_CMD_SIZE);
+-DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data.kick.work_est_cmd_header_offset, 40);
+-DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data.cleanup.sync_fw_addr, 16);
+-DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data.freelist_gs.oom_ready_limit, 24);
+-DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data.freelists_reconstruction.freelist_ids, 12);
+-DDK19_CHECK(struct ddk19_fwif_fwccb_cmd, data, 8);
+-DDK19_CHECK(struct ddk19_fwif_fwccb_cmd, data.freelists_reconstruction.freelist_ids, 16);
+-DDK19_CHECK(struct ddk19_fwif_fwccb_cmd, data.context_reset.pc_address, 24);
+-
+-static_assert(sizeof(struct ddk19_fwif_ccb_cmd_header) == 56);
+-DDK19_CHECK(struct ddk19_fwif_ccb_cmd_header, work_est_return_data_index, 24);
+-DDK19_CHECK(struct ddk19_fwif_ccb_cmd_header, robustness_reset_reason, 48);
+-
++static_assert(sizeof(struct ddk19_fwif_init) == 616);
++DDK19_CHECK(struct ddk19_fwif_init, dpx_control_stream_base, 40);
++DDK19_CHECK(struct ddk19_fwif_init, filter_flags, 80);
++DDK19_CHECK(struct ddk19_fwif_init, breakpoint_temps, 160);
++DDK19_CHECK(struct ddk19_fwif_init, runtime_cfg, 272);
++DDK19_CHECK(struct ddk19_fwif_init, counter_dump_ctl, 312);
++DDK19_CHECK(struct ddk19_fwif_init, compchecks, 352);
++DDK19_CHECK(struct ddk19_fwif_init, coremem_data_store, 424);
++DDK19_CHECK(struct ddk19_fwif_init, pdvfs_opp_info, 464);
++DDK19_CHECK(struct ddk19_fwif_init, core_clock_rate, 600);
++DDK19_CHECK(struct ddk19_fwif_init, gpio_validation_mode, 612);
++static_assert(sizeof(struct ddk19_fwif_os_config) == 28);
++DDK19_CHECK(struct ddk19_fwif_os_config, guest_hwrinfobuf_ctl, 24);
++static_assert(sizeof(struct ddk19_fwif_compchecks) == 72);
++DDK19_CHECK(struct ddk19_fwif_compchecks, fw_processor_version, 48);
++DDK19_CHECK(struct ddk19_fwif_compchecks, updated, 64);
++static_assert(sizeof(struct ddk19_fwif_ccb_ctl) == 16);
++DDK19_CHECK(struct ddk19_fwif_ccb_ctl, cmd_size, 12);
++static_assert(sizeof(struct ddk19_fwif_runtime_cfg) == 20);
++DDK19_CHECK(struct ddk19_fwif_runtime_cfg, hwperf_buf, 16);
++static_assert(sizeof(struct ddk19_fwif_tracebuf) == 728);
++DDK19_CHECK(struct ddk19_fwif_tracebuf, hwr_dm_locked_up_count, 432);
++DDK19_CHECK(struct ddk19_fwif_tracebuf, hwr_dm_recovered_count, 488);
++DDK19_CHECK(struct ddk19_fwif_tracebuf, hwr_counter, 544);
++DDK19_CHECK(struct ddk19_fwif_tracebuf, hwperf_r_idx, 588);
++DDK19_CHECK(struct ddk19_fwif_tracebuf, start_idle_time, 632);
++DDK19_CHECK(struct ddk19_fwif_tracebuf, t1_pcx_w_off, 708);
++DDK19_CHECK(struct ddk19_fwif_tracebuf, interrupt_time, 720);
++static_assert(sizeof(struct ddk19_fwif_ccb_cmd_header) == 48);
++DDK19_CHECK(struct ddk19_fwif_ccb_cmd_header, robustness_reset_reason, 40);
+ static_assert(sizeof(struct ddk19_fwif_fwcommoncontext) == 160);
+-DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, ccb_meta_dma_dev_vaddr, 8);
+-DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, waiting_node, 24);
+-DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, fw_mem_context_fw_addr, 40);
+-DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, context_state_fw_addr, 48);
+-DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, rf_cmd_fw_addr, 56);
+-DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, priority, 64);
+-DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, mcu_fence_addr, 72);
++DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, run_node, 40);
+ DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, server_common_context_id, 80);
+-DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, dm, 104);
+-DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, wait_signal_address, 112);
+-DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, cbuf_queue_ctrl_addr, 136);
++DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, wait_signal_node, 120);
+ DDK19_CHECK(struct ddk19_fwif_fwcommoncontext, read_offset_needs_reset, 152);
+-
+-static_assert(sizeof(struct ddk19_fwif_cmd_compute) == 120);
+-
+-static_assert(sizeof(struct ddk19_fwif_render_target) == 16);
+-static_assert(sizeof(struct ddk19_fwif_rta_ctl) == 32);
+-DDK19_CHECK(struct ddk19_fwif_rta_ctl, max_rts, 24);
++static_assert(sizeof(struct ddk19_fwif_freelist) == 56);
++DDK19_CHECK(struct ddk19_fwif_freelist, hwr_counter, 40);
++DDK19_CHECK(struct ddk19_fwif_freelist, ready_pages, 52);
+ static_assert(sizeof(struct ddk19_fwif_hwrtdata) == 328);
+-DDK19_CHECK(struct ddk19_fwif_hwrtdata, pm_mlist_dev_addr, 16);
+-DDK19_CHECK(struct ddk19_fwif_hwrtdata, pm_mlist_stack_pointer, 176);
+-DDK19_CHECK(struct ddk19_fwif_hwrtdata, freelists_fw_addr, 184);
++DDK19_CHECK(struct ddk19_fwif_hwrtdata, vce_last_cat_base, 56);
++DDK19_CHECK(struct ddk19_fwif_hwrtdata, te_last_cat_base, 120);
++DDK19_CHECK(struct ddk19_fwif_hwrtdata, alist_last_cat_base, 160);
+ DDK19_CHECK(struct ddk19_fwif_hwrtdata, parent_render_target_fw_addr, 200);
+-DDK19_CHECK(struct ddk19_fwif_hwrtdata, ta_cleanup_ctl, 208);
+-DDK19_CHECK(struct ddk19_fwif_hwrtdata, rta_ctl_fw_addr, 228);
+ DDK19_CHECK(struct ddk19_fwif_hwrtdata, ppp_screen, 240);
+-DDK19_CHECK(struct ddk19_fwif_hwrtdata, ppp_multi_sample_ctl, 248);
+-DDK19_CHECK(struct ddk19_fwif_hwrtdata, tpc_stride, 256);
+-DDK19_CHECK(struct ddk19_fwif_hwrtdata, tail_ptrs_dev_addr, 264);
+-DDK19_CHECK(struct ddk19_fwif_hwrtdata, tpc_size, 272);
+-DDK19_CHECK(struct ddk19_fwif_hwrtdata, isp_merge_lower_x, 296);
++DDK19_CHECK(struct ddk19_fwif_hwrtdata, mtile_stride, 280);
+ DDK19_CHECK(struct ddk19_fwif_hwrtdata, disable_tile_reordering, 320);
+-static_assert(sizeof(struct ddk19_fwif_cmd_ta) == 280);
+-DDK19_CHECK(struct ddk19_fwif_cmd_ta, vdm_context_state_base_addr, 104);
+-DDK19_CHECK(struct ddk19_fwif_cmd_ta, flags, 216);
+-DDK19_CHECK(struct ddk19_fwif_cmd_ta, hwrt_data_fw_addr, 224);
+-DDK19_CHECK(struct ddk19_fwif_cmd_ta, max_deadline_ms, 256);
+-DDK19_CHECK(struct ddk19_fwif_cmd_ta, dummy_rgnhdr_te_psgregion_addr, 264);
+-static_assert(sizeof(struct ddk19_fwif_cmd_3d) == 664);
++DDK19_CHECK(struct ddk19_fwif_hwrtdata, owner_ta_fw_addr, 324);
++static_assert(sizeof(struct ddk19_fwif_render_target) == 16);
++DDK19_CHECK(struct ddk19_fwif_render_target, ta_caches_need_zeroing, 8);
++static_assert(sizeof(struct ddk19_fwif_rta_ctl) == 32);
++DDK19_CHECK(struct ddk19_fwif_rta_ctl, max_rts, 24);
++static_assert(sizeof(struct ddk19_fwif_cmd_ta) == 288);
++DDK19_CHECK(struct ddk19_fwif_cmd_ta, vdm_ctrl_stream_base, 40);
++DDK19_CHECK(struct ddk19_fwif_cmd_ta, tpu_yuv_csc_coefficients, 80);
++DDK19_CHECK(struct ddk19_fwif_cmd_ta, ta_context_state_base_addr, 120);
++DDK19_CHECK(struct ddk19_fwif_cmd_ta, flags, 224);
++DDK19_CHECK(struct ddk19_fwif_cmd_ta, max_deadline_ms, 264);
++DDK19_CHECK(struct ddk19_fwif_cmd_ta, brn61484_live_rt, 280);
++static_assert(sizeof(struct ddk19_fwif_cmd_3d) == 672);
+ DDK19_CHECK(struct ddk19_fwif_cmd_3d, isp_mtile_base, 72);
+-DDK19_CHECK(struct ddk19_fwif_cmd_3d, isp_rgn, 216);
+-DDK19_CHECK(struct ddk19_fwif_cmd_3d, event_pixel_pds_code, 256);
+-DDK19_CHECK(struct ddk19_fwif_cmd_3d, pbe_word, 288);
++DDK19_CHECK(struct ddk19_fwif_cmd_3d, isp_dbias_base, 112);
++DDK19_CHECK(struct ddk19_fwif_cmd_3d, isp_zlsctl, 152);
++DDK19_CHECK(struct ddk19_fwif_cmd_3d, isp_stencil_load_base, 192);
++DDK19_CHECK(struct ddk19_fwif_cmd_3d, fb_cdc_zls, 232);
++DDK19_CHECK(struct ddk19_fwif_cmd_3d, pr_event_pixel_pds_data, 272);
+ DDK19_CHECK(struct ddk19_fwif_cmd_3d, pbe, 480);
+ DDK19_CHECK(struct ddk19_fwif_cmd_3d, tpumaddctrl, 520);
+-DDK19_CHECK(struct ddk19_fwif_cmd_3d, pds_bgnd, 528);
++DDK19_CHECK(struct ddk19_fwif_cmd_3d, pds_pr_bgnd, 560);
+ DDK19_CHECK(struct ddk19_fwif_cmd_3d, isp_dummy_stencil_store_base, 600);
+-DDK19_CHECK(struct ddk19_fwif_cmd_3d, flags, 608);
+-DDK19_CHECK(struct ddk19_fwif_cmd_3d, zls_stride, 632);
+-DDK19_CHECK(struct ddk19_fwif_cmd_3d, zslice_offsets, 640);
+-DDK19_CHECK(struct ddk19_fwif_cmd_3d, max_deadline_ms, 656);
++DDK19_CHECK(struct ddk19_fwif_cmd_3d, zls_stride, 640);
++DDK19_CHECK(struct ddk19_fwif_cmd_3d, max_deadline_ms, 664);
+ static_assert(sizeof(struct ddk19_fwif_cmd_transfer) == 272);
+ DDK19_CHECK(struct ddk19_fwif_cmd_transfer, pds_bgnd, 56);
+-DDK19_CHECK(struct ddk19_fwif_cmd_transfer, isp_render, 104);
+-DDK19_CHECK(struct ddk19_fwif_cmd_transfer, isp_pixel_base, 128);
+-DDK19_CHECK(struct ddk19_fwif_cmd_transfer, event_pixel_pds_data, 184);
+-DDK19_CHECK(struct ddk19_fwif_cmd_transfer, pbe_word, 192);
++DDK19_CHECK(struct ddk19_fwif_cmd_transfer, tpu_yuv_csc_coefficients, 96);
++DDK19_CHECK(struct ddk19_fwif_cmd_transfer, isp_render_origin, 136);
++DDK19_CHECK(struct ddk19_fwif_cmd_transfer, event_pixel_pds_code, 176);
++DDK19_CHECK(struct ddk19_fwif_cmd_transfer, frame_num, 264);
+ DDK19_CHECK(struct ddk19_fwif_cmd_transfer, flags, 268);
+-static_assert(sizeof(struct ddk19_fwif_freelist) == 64);
+-DDK19_CHECK(struct ddk19_fwif_freelist, hwr_counter, 40);
+-DDK19_CHECK(struct ddk19_fwif_freelist, oom_ready_limit, 56);
+-DDK19_CHECK(struct ddk19_fwif_cmd_compute, cdm_context_state_base_addr, 56);
+-DDK19_CHECK(struct ddk19_fwif_cmd_compute, flags, 112);
+-
+-static_assert(sizeof(struct ddk19_fwif_ccb_ctl) == 16);
+-static_assert(sizeof(struct ddk19_fwif_os_config) == 12);
+-static_assert(sizeof(struct ddk19_fwif_compchecks_bvnc) == 24);
+-static_assert(sizeof(struct ddk19_fwif_compchecks) == 72);
+-DDK19_CHECK(struct ddk19_fwif_compchecks, updated, 64);
+-
+-static_assert(sizeof(struct ddk19_fwif_init) == 608);
+-DDK19_CHECK(struct ddk19_fwif_init, fault_phys_addr, 8);
+-DDK19_CHECK(struct ddk19_fwif_init, tdm_tpu_yuv_coeffs_heap_base, 56);
+-DDK19_CHECK(struct ddk19_fwif_init, filter_flags, 80);
+-DDK19_CHECK(struct ddk19_fwif_init, kccb_ctl, 84);
+-DDK19_CHECK(struct ddk19_fwif_init, fwccb, 96);
+-DDK19_CHECK(struct ddk19_fwif_init, sigbuf_ctl, 104);
+-DDK19_CHECK(struct ddk19_fwif_init, enable_logging, 160);
+-DDK19_CHECK(struct ddk19_fwif_init, bif_tiling_mode, 176);
+-DDK19_CHECK(struct ddk19_fwif_init, bif_tiling_cfg, 184);
+-DDK19_CHECK(struct ddk19_fwif_init, runtime_cfg, 280);
+-DDK19_CHECK(struct ddk19_fwif_init, hwperf_filter, 288);
+-DDK19_CHECK(struct ddk19_fwif_init, hwperf_ctl, 308);
+-DDK19_CHECK(struct ddk19_fwif_init, firmware_started, 324);
+-DDK19_CHECK(struct ddk19_fwif_init, jones_disable_mask, 336);
+-DDK19_CHECK(struct ddk19_fwif_init, compchecks, 344);
+-DDK19_CHECK(struct ddk19_fwif_init, coremem_data_store, 416);
+-DDK19_CHECK(struct ddk19_fwif_init, firmware_perf, 432);
+-DDK19_CHECK(struct ddk19_fwif_init, slc3_fence_dev_vaddr, 440);
+-DDK19_CHECK(struct ddk19_fwif_init, t1_stack, 448);
+-DDK19_CHECK(struct ddk19_fwif_init, pdvfs_opp_info, 456);
+-DDK19_CHECK(struct ddk19_fwif_init, core_clock_rate, 592);
+-DDK19_CHECK(struct ddk19_fwif_init, gpio_validation_mode, 604);
+-
+-static_assert(sizeof(struct ddk19_fwif_runtime_cfg) == 20);
+-static_assert(sizeof(struct ddk19_fwif_assertbuf) == 404);
++static_assert(sizeof(struct ddk19_fwif_cmd_compute) == 144);
++DDK19_CHECK(struct ddk19_fwif_cmd_compute, tpu, 40);
++DDK19_CHECK(struct ddk19_fwif_cmd_compute, cdm_terminate_pds, 80);
++DDK19_CHECK(struct ddk19_fwif_cmd_compute, pds_min_attr, 120);
++DDK19_CHECK(struct ddk19_fwif_cmd_compute, frame_num, 136);
+ 
+-static_assert(sizeof(struct ddk19_fwif_tracebuf) == 728);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, trace_buf[0].trace_buffer_host, 16);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, trace_buf[0].assert_buf, 24);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, hwr_dm_locked_up_count, 432);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, hwr_counter, 544);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, hwperf_r_idx, 588);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, hwperf_size, 600);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, kccb_cmds_executed, 624);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, start_idle_time, 632);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, pow_mon_energy, 640);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, t1_pcx_w_off, 708);
+-DDK19_CHECK(struct ddk19_fwif_tracebuf, interrupt_time, 720);
++static_assert(sizeof(struct ddk19_fwif_kccb_cmd) == DDK19_KCCB_CMD_SIZE);
++static_assert(sizeof(struct ddk19_fwif_fwccb_cmd) == DDK19_FWCCB_CMD_SIZE);
++DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data, 8);
++DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data.mmu_cache.sync_update_val, 20);
++DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data.kick.work_est_cmd_header_offset, 36);
++DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data.cleanup.sync_fw_addr, 16);
++DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data.freelist_gs.ready_pages, 20);
++DDK19_CHECK(struct ddk19_fwif_kccb_cmd, data.freelists_reconstruction.freelist_ids, 12);
++DDK19_CHECK(struct ddk19_fwif_fwccb_cmd, data, 8);
++DDK19_CHECK(struct ddk19_fwif_fwccb_cmd, data.freelists_reconstruction.freelist_ids, 16);
++DDK19_CHECK(struct ddk19_fwif_fwccb_cmd, data.context_reset.pc_address, 24);
+ 
+ #endif /* PVR_DDK19_FWIF_H */
+diff --git a/drivers/gpu/drm/imagination/pvr_free_list.c b/drivers/gpu/drm/imagination/pvr_free_list.c
+index f61b48a..1664064 100644
+--- a/drivers/gpu/drm/imagination/pvr_free_list.c
++++ b/drivers/gpu/drm/imagination/pvr_free_list.c
+@@ -397,10 +397,8 @@ void pvr_free_list_process_grow_req(struct pvr_device *pvr_dev,
+ 	resp->ready_pages = free_list->ready_pages;
+ 
+ 	if (pvr_dev->device_data->ddk19) {
+-		u32 oom_ready_limit = calculate_free_list_ready_pages(free_list, resp->ready_pages);
+-
+ 		pvr_free_list_put(free_list);
+-		WARN_ON(pvr_ddk19_free_list_grow_update(pvr_dev, resp, oom_ready_limit));
++		WARN_ON(pvr_ddk19_free_list_grow_update(pvr_dev, resp));
+ 		return;
+ 	}
+ 

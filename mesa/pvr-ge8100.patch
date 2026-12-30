@@ -1,0 +1,1602 @@
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 99b4431..0dc8520 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -3112,21 +3112,21 @@ index("uint16_t", "smp_flags_pco")
+ # smp_pco(data, tex_state, smp_state)
+ # Performs a standard sampling operation with the given data and state words.
+ # Outputs between 1-4 comps.
+-intrinsic("smp_pco", src_comp=[16, 4, 4], dest_comp=0, indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
++intrinsic("smp_pco", src_comp=[-1, 4, 4], dest_comp=0, indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
+ 
+ # smp_coeffs_pco(data, tex_state, smp_state)
+ # Returns the calculated sampling coefficients for the given data and state words.
+ # Actually outputs 7/14 components, but NIR doesn't support those for num_components, so fake it as 16 for now.
+-intrinsic("smp_coeffs_pco", src_comp=[16, 4, 4], dest_comp=16, indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
++intrinsic("smp_coeffs_pco", src_comp=[-1, 4, 4], dest_comp=16, indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
+ 
+ # smp_raw_pco(data, tex_state, smp_state)
+ # Returns the raw sampling data for the given data and state words.
+ # Actually outputs 4/8/12/16 components, but NIR doesn't support num_components == 12, so fake it as 8 for now.
+-intrinsic("smp_raw_pco", src_comp=[16, 4, 4], dest_comp=16, indices=[SMP_FLAGS_PCO, RANGE, ENABLED_CHANNELS, ACCESS], bit_sizes=[32])
++intrinsic("smp_raw_pco", src_comp=[-1, 4, 4], dest_comp=16, indices=[SMP_FLAGS_PCO, RANGE, ENABLED_CHANNELS, ACCESS], bit_sizes=[32])
+ 
+ # smp_write_pco(data, tex_state, smp_state)
+ # Performs a sample write for the given data and state words.
+-intrinsic("smp_write_pco", src_comp=[16, 4, 4], indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
++intrinsic("smp_write_pco", src_comp=[-1, 4, 4], indices=[SMP_FLAGS_PCO, RANGE, ACCESS], bit_sizes=[32])
+ 
+ # alphatst_pco(data, comparator, comparison op)
+ # Performs an alpha test on the given parameters, returning float 0/1 depending on the comparison result.
+diff --git a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
+index 8394f04..a6d006d 100644
+--- a/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
++++ b/src/gallium/drivers/zink/nir_to_spirv/nir_to_spirv.c
+@@ -5625,8 +5625,7 @@ optimize_nir(struct nir_shader *nir)
+       NIR_PASS(progress, nir, nir_opt_cse);
+ 
+       nir_opt_peephole_select_options peephole_select_options = {
+-         .limit = 64,
+-         .expensive_alu_ok = true,
++         .limit = 8,
+       };
+       NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
+       NIR_PASS(progress, nir, nir_opt_phi_precision);
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index c11c6a2..71107d0 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3092,6 +3092,7 @@ init_driver_workarounds(struct zink_screen *screen)
+    case VK_DRIVER_ID_MESA_TURNIP:
+    case VK_DRIVER_ID_MESA_PANVK:
+    case VK_DRIVER_ID_MESA_V3DV:
++   case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:
+    case VK_DRIVER_ID_IMAGINATION_PROPRIETARY:
+    case VK_DRIVER_ID_QUALCOMM_PROPRIETARY:
+    case VK_DRIVER_ID_BROADCOM_PROPRIETARY:
+diff --git a/src/imagination/pco/pco_data.h b/src/imagination/pco/pco_data.h
+index 692e3fe..69d1e14 100644
+--- a/src/imagination/pco/pco_data.h
++++ b/src/imagination/pco/pco_data.h
+@@ -126,6 +126,10 @@ typedef struct _pco_fs_data {
+    struct {
+       bool color_write_enable;
+    } meta_present;
++
++   /* Bits of the metadata word already known when the shader is compiled. */
++   uint32_t meta_known;
++   uint32_t meta_value;
+ } pco_fs_data;
+ 
+ /** PCO compute shader-specific data. */
+@@ -184,6 +188,20 @@ typedef struct _pco_push_const_data {
+    unsigned used;
+ } pco_push_const_data;
+ 
++/** Most dwords of one uniform buffer that are copied to shared registers. */
++#define PCO_UBO_PRELOAD_MAX_DWORDS 64U
++#define PCO_UBO_PRELOAD_SLOTS 2U
++
++/** PCO uniform buffer range copied to shared registers before the shader. */
++typedef struct _pco_ubo_preload_data {
++   pco_range range; /** Shared registers; count is 0 when unused. */
++
++   unsigned desc_set; /** Descriptor set of the buffer. */
++   unsigned binding; /** Binding of the buffer. */
++   unsigned elem; /** Element in the binding. */
++   unsigned offset; /** First dword that is copied. */
++} pco_ubo_preload_data;
++
+ /** PCO common data. */
+ typedef struct _pco_common_data {
+    /** System value mappings. */
+@@ -195,6 +213,10 @@ typedef struct _pco_common_data {
+    /** Push constant data. */
+    pco_push_const_data push_consts;
+ 
++   /** Uniform buffer data copied to shared registers. */
++   pco_ubo_preload_data ubo_preload[PCO_UBO_PRELOAD_SLOTS];
++   bool preload_ubos; /** Whether the driver can set up ubo_preload. */
++
+    pco_range point_sampler;
+    pco_range ia_sampler;
+ 
+diff --git a/src/imagination/pco/pco_debug.c b/src/imagination/pco/pco_debug.c
+index b8b5390..feda52b 100644
+--- a/src/imagination/pco/pco_debug.c
++++ b/src/imagination/pco/pco_debug.c
+@@ -26,6 +26,7 @@ static const struct debug_named_value pco_debug_options[] = {
+    { "val_skip", PCO_DEBUG_VAL_SKIP, "Skip IR validation." },
+    { "reindex", PCO_DEBUG_REINDEX, "Reindex IR at the end of each pass." },
+    { "no_pred_cf", PCO_DEBUG_NO_PRED_CF, "No predicated execution in CF." },
++   { "no_pair", PCO_DEBUG_NO_PAIR, "One operation in each group." },
+    { "alloc_extra_vtxins",
+      PCO_DEBUG_ALLOC_EXTRA_VTXINS,
+      "Allocates additional vertex input registers." },
+diff --git a/src/imagination/pco/pco_group_instrs.c b/src/imagination/pco/pco_group_instrs.c
+index b46a2b1..6f522ff 100644
+--- a/src/imagination/pco/pco_group_instrs.c
++++ b/src/imagination/pco/pco_group_instrs.c
+@@ -15,6 +15,7 @@
+ #include "pco_builder.h"
+ #include "pco_map.h"
+ #include "util/macros.h"
++#include "util/u_dynarray.h"
+ 
+ #include <stdbool.h>
+ 
+@@ -171,6 +172,287 @@ static inline void calc_align_padding(pco_igrp *last_igrp,
+    }
+ }
+ 
++/** How many instructions are searched for a second operation of a group. */
++#define PCO_PAIR_WINDOW 24
++
++/**
++ * \brief Returns whether an instruction can be one of the two operations
++ * (phase 0 and phase 1) of a main group.
++ */
++static bool can_pair(pco_instr *instr)
++{
++   switch (instr->op) {
++   case PCO_OP_FADD:
++   case PCO_OP_FMUL:
++   case PCO_OP_FMAD:
++   case PCO_OP_MBYP:
++      break;
++
++   default:
++      return false;
++   }
++
++   if (pco_instr_get_rpt(instr) > 1 || pco_instr_get_olchk(instr) ||
++       pco_instr_get_end(instr) || pco_instr_get_atom(instr)) {
++      return false;
++   }
++
++   if (!pco_ref_is_reg(instr->dest[0]) ||
++       pco_ref_get_reg_class(instr->dest[0]) != PCO_REG_CLASS_TEMP) {
++      return false;
++   }
++
++   pco_foreach_instr_src (psrc, instr) {
++      if (!pco_ref_is_reg(*psrc))
++         return false;
++
++      switch (pco_ref_get_reg_class(*psrc)) {
++      case PCO_REG_CLASS_TEMP:
++      case PCO_REG_CLASS_VTXIN:
++      case PCO_REG_CLASS_COEFF:
++      case PCO_REG_CLASS_SHARED:
++      case PCO_REG_CLASS_CONST:
++         break;
++
++      default:
++         return false;
++      }
++   }
++
++   return true;
++}
++
++/** \brief Returns whether other instructions can be moved over this one. */
++static bool can_cross(const pco_instr *instr)
++{
++   switch (instr->op) {
++   case PCO_OP_FADD:
++   case PCO_OP_FMUL:
++   case PCO_OP_FMAD:
++   case PCO_OP_MBYP:
++   case PCO_OP_MOVS1:
++   case PCO_OP_MOVI32:
++   case PCO_OP_FRCP:
++   case PCO_OP_FRSQ:
++   case PCO_OP_FLOG:
++   case PCO_OP_FEXP:
++   case PCO_OP_MIN:
++   case PCO_OP_MAX:
++   case PCO_OP_CSEL:
++   case PCO_OP_PSEL:
++   case PCO_OP_SCMP:
++   case PCO_OP_BCMP:
++   case PCO_OP_PCK:
++   case PCO_OP_UNPCK:
++   case PCO_OP_LOGICAL:
++      break;
++
++   default:
++      return false;
++   }
++
++   if (pco_instr_has_end(instr) && pco_instr_get_end(instr))
++      return false;
++
++   if (pco_instr_has_atom(instr) && pco_instr_get_atom(instr))
++      return false;
++
++   pco_foreach_instr_dest (pdest, instr) {
++      if (pco_ref_is_idx_reg(*pdest))
++         return false;
++   }
++
++   pco_foreach_instr_src (psrc, instr) {
++      if (pco_ref_is_idx_reg(*psrc))
++         return false;
++   }
++
++   return true;
++}
++
++/** \brief Returns whether two register ranges overlap (conservative). */
++static bool regs_overlap(pco_ref a, unsigned a_rpt, pco_ref b, unsigned b_rpt)
++{
++   if (!pco_ref_is_reg(a) || !pco_ref_is_reg(b))
++      return false;
++
++   if (pco_ref_get_reg_class(a) != pco_ref_get_reg_class(b))
++      return false;
++
++   unsigned a_start = pco_ref_get_reg_index(a);
++   unsigned b_start = pco_ref_get_reg_index(b);
++   unsigned a_end = a_start + MAX2(pco_ref_get_chans(a), a_rpt);
++   unsigned b_end = b_start + MAX2(pco_ref_get_chans(b), b_rpt);
++
++   return a_start < b_end && b_start < a_end;
++}
++
++/**
++ * \brief Returns whether second can be moved from after to before first
++ * (or at the same time when same_time is set).
++ */
++static bool
++is_independent(const pco_instr *first, const pco_instr *second, bool same_time)
++{
++   unsigned first_rpt = pco_instr_has_rpt(first) ? pco_instr_get_rpt(first) : 1;
++
++   pco_foreach_instr_dest (pdest, first) {
++      if (regs_overlap(*pdest, first_rpt, second->dest[0], 1))
++         return false;
++
++      pco_foreach_instr_src (psrc, second) {
++         if (regs_overlap(*pdest, first_rpt, *psrc, 1))
++            return false;
++      }
++   }
++
++   /* The sources of a group are read before its destinations are written. */
++   if (same_time)
++      return true;
++
++   pco_foreach_instr_src (psrc, first) {
++      if (regs_overlap(*psrc, first_rpt, second->dest[0], 1))
++         return false;
++   }
++
++   return true;
++}
++
++/** \brief Returns whether the sources of p0 and p1 fit in one group. */
++static bool pair_encodable(const pco_instr *p0, const pco_instr *p1)
++{
++   pco_igrp igrp = { 0 };
++   igrp.hdr.alutype = PCO_ALUTYPE_MAIN;
++
++   pco_foreach_instr_src (psrc, p0) {
++      unsigned src_index = psrc - p0->src;
++      if (!ref_src_map_valid(*psrc, PCO_IO_S0 + src_index, NULL))
++         return false;
++
++      igrp.srcs.s[src_index] = *psrc;
++   }
++
++   pco_foreach_instr_src (psrc, p1) {
++      unsigned src_index = psrc - p1->src;
++      if (!ref_src_map_valid(*psrc, PCO_IO_S3 + src_index, NULL))
++         return false;
++
++      igrp.srcs.s[ROGUE_ALU_INPUT_GROUP_SIZE + src_index] = *psrc;
++   }
++
++   return pco_igrp_srcs_encodable(&igrp, false) &&
++          pco_igrp_srcs_encodable(&igrp, true);
++}
++
++/**
++ * \brief Searches an instruction that can share the group of instr.
++ *
++ * \param[in] instr Instruction that is about to be grouped.
++ * \param[out] swap Whether instr has to be the phase 1 operation.
++ * \return The other instruction, or NULL.
++ */
++static pco_instr *find_pair(pco_instr *instr, bool *swap)
++{
++   if (!can_pair(instr))
++      return NULL;
++
++   pco_instr *crossed[PCO_PAIR_WINDOW];
++   unsigned num_crossed = 0;
++
++   pco_block *block = instr->parent_block;
++   list_for_each_entry_from (pco_instr,
++                             cand,
++                             instr->link.next,
++                             &block->instrs,
++                             link) {
++      bool ok = can_pair(cand) &&
++                pco_instr_get_exec_cnd(cand) == pco_instr_get_exec_cnd(instr) &&
++                is_independent(instr, cand, true);
++
++      for (unsigned u = 0; ok && u < num_crossed; ++u)
++         ok = is_independent(crossed[u], cand, false);
++
++      if (ok) {
++         *swap = false;
++         if (pair_encodable(instr, cand))
++            return cand;
++
++         *swap = true;
++         if (pair_encodable(cand, instr))
++            return cand;
++      }
++
++      if (num_crossed == ARRAY_SIZE(crossed) || !can_cross(cand))
++         return NULL;
++
++      crossed[num_crossed++] = cand;
++   }
++
++   return NULL;
++}
++
++/** \brief Adds an instruction to a group as its phase 1 operation. */
++static void add_pair(pco_igrp *igrp, pco_instr *instr)
++{
++   /* These are properties of the group, already set by the other operation. */
++   pco_instr_set_mod(instr, PCO_OP_MOD_OLCHK, 0);
++   pco_instr_set_mod(instr, PCO_OP_MOD_EXEC_CND, 0);
++   pco_instr_set_mod(instr, PCO_OP_MOD_END, 0);
++   pco_instr_set_mod(instr, PCO_OP_MOD_ATOM, 0);
++   pco_instr_set_mod(instr, PCO_OP_MOD_RPT, 1);
++
++   igrp->hdr.oporg = PCO_OPORG_P0_P1;
++   igrp->hdr.w1p = true;
++
++   list_del(&instr->link);
++   igrp->instrs[PCO_OP_PHASE_1] = instr;
++   instr->phase = PCO_OP_PHASE_1;
++   instr->parent_igrp = igrp;
++   ralloc_steal(igrp, instr);
++
++   pco_foreach_instr_src (psrc, instr) {
++      unsigned src_index = psrc - instr->src;
++      pco_ref *igrp_src = &igrp->srcs.s[ROGUE_ALU_INPUT_GROUP_SIZE + src_index];
++
++      *igrp_src = *psrc;
++      *psrc = pco_ref_io(PCO_IO_S3 + src_index);
++      pco_ref_xfer_mods(psrc, igrp_src, true);
++   }
++
++   igrp->iss.is[5] = pco_ref_io(PCO_IO_FT1);
++   igrp->dests.w[1] = instr->dest[0];
++   instr->dest[0] = pco_ref_io(PCO_IO_FT1);
++
++   unsigned variant;
++   switch (instr->op) {
++   case PCO_OP_FADD:
++      variant = pco_fadd_variant(instr);
++      break;
++
++   case PCO_OP_FMUL:
++      variant = pco_fmul_variant(instr);
++      break;
++
++   case PCO_OP_FMAD:
++      variant = pco_fmad_variant(instr);
++      break;
++
++   case PCO_OP_MBYP:
++      variant = pco_mbyp_variant(instr);
++      break;
++
++   default:
++      UNREACHABLE("");
++   }
++
++   igrp->variant.instr[PCO_OP_PHASE_1].main = variant;
++   igrp->variant.hdr = pco_igrp_hdr_variant(igrp);
++   igrp->variant.lower_src = pco_igrp_src_variant(igrp, false);
++   igrp->variant.upper_src = pco_igrp_src_variant(igrp, true);
++   igrp->variant.iss = pco_igrp_iss_variant(igrp);
++   igrp->variant.dest = pco_igrp_dest_variant(igrp);
++}
++
+ /**
+  * \brief Converts a PCO instruction to an instruction group.
+  *
+@@ -178,15 +460,24 @@ static inline void calc_align_padding(pco_igrp *last_igrp,
+  * \param[in] instr PCO instruction.
+  * \param[out] igrp PCO instruction group.
+  * \param[in,out] offset_bytes The cumulative shader offset (in bytes).
++ * \return The other instruction that was added to the group, or NULL.
+  */
+-static void pco_instr_to_igrp(pco_builder *b,
+-                              pco_instr *instr,
+-                              pco_igrp *igrp,
+-                              unsigned *offset_bytes)
++static pco_instr *pco_instr_to_igrp(pco_builder *b,
++                                    pco_instr *instr,
++                                    pco_igrp *igrp,
++                                    unsigned *offset_bytes)
+ {
+-   pco_map_igrp(igrp, instr);
++   bool swap = false;
++   pco_instr *pair = PCO_DEBUG(NO_PAIR) ? NULL : find_pair(instr, &swap);
++
++   pco_map_igrp(igrp, pair && swap ? pair : instr);
++   if (pair)
++      add_pair(igrp, swap ? instr : pair);
++
+    calc_lengths(igrp, offset_bytes);
+    pco_builder_insert_igrp(b, igrp);
++
++   return pair;
+ }
+ 
+ /**
+@@ -209,10 +500,35 @@ bool pco_group_instrs(pco_shader *shader)
+        */
+       pco_foreach_block_in_func (block, func) {
+          b = pco_builder_create(func, pco_cursor_before_block(block));
+-         pco_foreach_instr_in_block_safe (instr, block) {
++
++         /* The groups are inserted in the list of the instructions, and a group
++          * can take an instruction from further on: walk a copy of the list.
++          */
++         struct util_dynarray instrs = UTIL_DYNARRAY_INIT;
++         pco_foreach_instr_in_block (instr, block) {
++            util_dynarray_append(&instrs, instr);
++         }
++
++         util_dynarray_foreach (&instrs, pco_instr *, pinstr) {
++            pco_instr *instr = *pinstr;
++
++            /* Already in a group, as the second operation. */
++            if (!instr)
++               continue;
++
+             igrp = pco_igrp_create(func);
+-            pco_instr_to_igrp(&b, instr, igrp, &offset_bytes);
++            pco_instr *pair =
++               pco_instr_to_igrp(&b, instr, igrp, &offset_bytes);
++
++            if (pair) {
++               util_dynarray_foreach (&instrs, pco_instr *, pother) {
++                  if (*pother == pair)
++                     *pother = NULL;
++               }
++            }
+          }
++
++         util_dynarray_fini(&instrs);
+       }
+ 
+       /* Ensure the final instruction group has a total size and offset
+diff --git a/src/imagination/pco/pco_internal.h b/src/imagination/pco/pco_internal.h
+index 5dcd85f..0271a79 100644
+--- a/src/imagination/pco/pco_internal.h
++++ b/src/imagination/pco/pco_internal.h
+@@ -64,6 +64,7 @@ enum pco_debug {
+    PCO_DEBUG_VAL_SKIP = BITFIELD64_BIT(0),
+    PCO_DEBUG_REINDEX = BITFIELD64_BIT(1),
+    PCO_DEBUG_NO_PRED_CF = BITFIELD64_BIT(2),
++   PCO_DEBUG_NO_PAIR = BITFIELD64_BIT(40),
+    PCO_DEBUG_ALLOC_EXTRA_VTXINS = BITFIELD64_BIT(3),
+    PCO_DEBUG_INT_SMP = BITFIELD64_BIT(4),
+    PCO_DEBUG_GLOBAL_SHMEM = BITFIELD64_BIT(5),
+@@ -1810,6 +1811,7 @@ bool pco_end(pco_shader *shader);
+ bool pco_group_instrs(pco_shader *shader);
+ bool pco_index(pco_shader *shader, bool skip_ssa);
+ bool pco_opt_comp_only_vecs(pco_shader *shader);
++bool pco_opt_vreg_copies(pco_shader *shader);
+ bool pco_nir_compute_instance_check(nir_shader *shader);
+ bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer);
+ bool pco_nir_link_multiview(nir_shader *producer,
+@@ -1817,7 +1819,7 @@ bool pco_nir_link_multiview(nir_shader *producer,
+                             pco_data *consumer_data);
+ bool pco_nir_lower_algebraic(nir_shader *shader);
+ bool pco_nir_lower_algebraic_late(nir_shader *shader);
+-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
++bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, pco_fs_data *fs);
+ bool pco_nir_lower_atomics(nir_shader *shader, pco_data *data);
+ bool pco_nir_lower_barriers(nir_shader *shader, pco_data *data);
+ void pco_nir_lower_clip_cull_vars(nir_shader *shader);
+diff --git a/src/imagination/pco/pco_ir.c b/src/imagination/pco/pco_ir.c
+index defcd0d..48177f6 100644
+--- a/src/imagination/pco/pco_ir.c
++++ b/src/imagination/pco/pco_ir.c
+@@ -52,6 +52,7 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
+    /* TODO: schedule after RA instead as e.g. vecs may no longer be the first
+     * time a drc result is used.
+     */
++   PCO_PASS(_, shader, pco_opt_vreg_copies);
+    PCO_PASS(_, shader, pco_schedule);
+    PCO_PASS(_, shader, pco_pre_ra_legalize);
+    PCO_PASS(_, shader, pco_ra);
+diff --git a/src/imagination/pco/pco_map.h.py b/src/imagination/pco/pco_map.h.py
+index 818ac4b..669c6f3 100644
+--- a/src/imagination/pco/pco_map.h.py
++++ b/src/imagination/pco/pco_map.h.py
+@@ -201,6 +201,51 @@ enum pco_src_variant pco_igrp_src_variant(const pco_igrp *igrp,
+    UNREACHABLE("");
+ }
+ 
++/* Whether the sources can be encoded, see pco_igrp_src_variant. */
++static inline
++bool pco_igrp_srcs_encodable(const pco_igrp *igrp, bool is_upper)
++{
++   unsigned offset = is_upper ? ROGUE_ALU_INPUT_GROUP_SIZE : 0;
++
++   pco_ref sA = igrp->srcs.s[0 + offset];
++   pco_ref sB = igrp->srcs.s[1 + offset];
++   pco_ref sC = igrp->srcs.s[2 + offset];
++   pco_ref mux = is_upper ? pco_ref_null() : igrp->iss.is[0];
++
++   bool sA_set = !pco_ref_is_null(sA);
++   bool sB_set = !pco_ref_is_null(sB);
++   bool sC_set = !pco_ref_is_null(sC);
++   bool mux_set = !pco_ref_is_null(mux);
++
++   int sbA_bits = sA_set ? pco_map_reg_bank_bits(sA) : -1;
++   int sA_bits = sA_set ? pco_map_reg_index_bits(sA) : -1;
++
++   int sbB_bits = sB_set ? pco_map_reg_bank_bits(sB) : -1;
++   int sB_bits = sB_set ? pco_map_reg_index_bits(sB) : -1;
++
++   int sbC_bits = sC_set ? pco_map_reg_bank_bits(sC) : -1;
++   int sC_bits = sC_set ? pco_map_reg_index_bits(sC) : -1;
++
++   int mux_bits = mux_set ? util_last_bit(pco_map_io_to_is0_sel(pco_ref_get_io(mux))) : -1;
++
++   bool is_ctrl = igrp->hdr.alutype == PCO_ALUTYPE_CONTROL;
++   bool no_srcs_set = !sA_set && !sB_set && !sC_set && !mux_set;
++   if (is_ctrl && no_srcs_set)
++      return true;
++
++% for variant, spec in [(bs.name.upper(), bs.data) for bs in I_SRC.bit_structs.values()]:
++   ${'else ' if not loop.first else ''}if (${'!' if not spec.is_upper else ''}is_upper &&
++            sbA_bits ${'==' if spec.sbA_bits == -1 else '<='} ${spec.sbA_bits} && sA_bits ${'==' if spec.sA_bits == -1 else '<='} ${spec.sA_bits} &&
++            sbB_bits ${'==' if spec.sbB_bits == -1 else '<='} ${spec.sbB_bits} && sB_bits ${'==' if spec.sB_bits == -1 else '<='} ${spec.sB_bits} &&
++            sbC_bits ${'==' if spec.sbC_bits == -1 else '<='} ${spec.sbC_bits} && sC_bits ${'==' if spec.sC_bits == -1 else '<='} ${spec.sC_bits} &&
++            mux_bits ${'==' if spec.mux_bits == -1 else '<='} ${spec.mux_bits}) {
++      return true;
++   }
++% endfor
++
++   return false;
++}
++
+ static inline
+ enum pco_iss_variant pco_igrp_iss_variant(const pco_igrp *igrp)
+ {
+diff --git a/src/imagination/pco/pco_nir.c b/src/imagination/pco/pco_nir.c
+index 1f464e4..fbefdd3 100644
+--- a/src/imagination/pco/pco_nir.c
++++ b/src/imagination/pco/pco_nir.c
+@@ -363,6 +363,57 @@ static void gather_common_store_data(nir_intrinsic_instr *intr,
+    }
+ }
+ 
++/* Collects the constant uniform buffer reads, so that they can come from shared
++ * registers (loaded once per draw) and not from memory (for every pixel).
++ */
++static void gather_ubo_preload_data(nir_intrinsic_instr *intr,
++                                    pco_common_data *common)
++{
++   if (!common->preload_ubos || intr->intrinsic != nir_intrinsic_load_ubo ||
++       intr->def.bit_size != 32 || !nir_src_is_const(intr->src[0]) ||
++       !nir_src_is_const(intr->src[1])) {
++      return;
++   }
++
++   unsigned offset = nir_src_as_uint(intr->src[1]);
++   if (offset % sizeof(uint32_t))
++      return;
++
++   unsigned desc_set, binding;
++   pco_unpack_desc(nir_src_comp_as_uint(intr->src[0], 0), &desc_set, &binding);
++   unsigned elem = nir_src_comp_as_uint(intr->src[0], 1);
++
++   unsigned start = offset / sizeof(uint32_t);
++   unsigned end = start + intr->def.num_components;
++
++   for (unsigned u = 0; u < ARRAY_SIZE(common->ubo_preload); ++u) {
++      pco_ubo_preload_data *preload = &common->ubo_preload[u];
++
++      if (!preload->range.count) {
++         preload->desc_set = desc_set;
++         preload->binding = binding;
++         preload->elem = elem;
++         preload->offset = start;
++         preload->range.count = end - start;
++         return;
++      }
++
++      if (preload->desc_set != desc_set || preload->binding != binding ||
++          preload->elem != elem) {
++         continue;
++      }
++
++      unsigned new_start = MIN2(preload->offset, start);
++      unsigned new_end = MAX2(preload->offset + preload->range.count, end);
++      if (new_end - new_start <= PCO_UBO_PRELOAD_MAX_DWORDS) {
++         preload->offset = new_start;
++         preload->range.count = new_end - new_start;
++      }
++
++      return;
++   }
++}
++
+ /**
+  * \brief Gather common data pass.
+  *
+@@ -378,6 +429,7 @@ static bool gather_common_data_pass(UNUSED struct nir_builder *b,
+    pco_data *data = cb_data;
+    data->common.uses.atomics |= intr_op_is_atomic(intr->intrinsic);
+    gather_common_store_data(intr, &data->common);
++   gather_ubo_preload_data(intr, &data->common);
+ 
+    return false;
+ }
+@@ -460,6 +512,9 @@ static bool should_vectorize_mem_cb(unsigned align_mul,
+    return true;
+ }
+ 
++/* A branch costs about 7 instruction groups, and it can skip the rest. */
++#define PCO_FLATTEN_LIMIT 8
++
+ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
+ {
+    bool progress;
+@@ -497,8 +552,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
+       NIR_PASS(progress, nir, nir_opt_cse);
+       NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+       nir_opt_peephole_select_options peep_opts = {
+-         .limit = 64,
+-         .expensive_alu_ok = true,
++         .limit = PCO_FLATTEN_LIMIT,
+       };
+       NIR_PASS(progress, nir, nir_opt_peephole_select, &peep_opts);
+ 
+@@ -992,7 +1046,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+ 
+       if (!internal)
+-         NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage);
++         NIR_PASS(_, nir, pco_nir_lower_alpha_to_coverage, &data->fs);
+ 
+       NIR_PASS(_, nir, nir_lower_blend, &data->fs.blend_opts);
+ 
+diff --git a/src/imagination/pco/pco_nir_pvfio.c b/src/imagination/pco/pco_nir_pvfio.c
+index 6194cf8..080ca26 100644
+--- a/src/imagination/pco/pco_nir_pvfio.c
++++ b/src/imagination/pco/pco_nir_pvfio.c
+@@ -516,6 +516,30 @@ static bool lower_pfo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+    return false;
+ }
+ 
++/** Field of the metadata word: a constant if the state is not dynamic. */
++static nir_def *
++fs_meta_field(nir_builder *b, const pco_fs_data *fs, unsigned offset, unsigned length)
++{
++   const uint32_t mask = BITFIELD_RANGE(offset, length);
++
++   if ((fs->meta_known & mask) == mask)
++      return nir_imm_int(b, (fs->meta_value & mask) >> offset);
++
++   return nir_ubitfield_extract_imm(b, nir_load_fs_meta_pco(b), offset, length);
++}
++
++/** True if the field is known, with this value. */
++static bool fs_meta_is(const pco_fs_data *fs,
++                       unsigned offset,
++                       unsigned length,
++                       uint32_t value)
++{
++   const uint32_t mask = BITFIELD_RANGE(offset, length);
++
++   return (fs->meta_known & mask) == mask &&
++          (fs->meta_value & mask) >> offset == value;
++}
++
+ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
+ {
+    bool has_depth_feedback = !!state->depth_feedback_src;
+@@ -544,7 +568,20 @@ static bool lower_isp_fb(nir_builder *b, struct pfo_state *state)
+       has_depth_feedback = true;
+    }
+ 
+-   if (!state->has_sample_check) {
++   /* With every sample enabled nothing can be discarded here. */
++   const bool all_samples = fs_meta_is(state->fs,
++                                       PVR_FS_META_SAMPLE_MASK_OFFSET,
++                                       PVR_FS_META_SAMPLE_MASK_LENGTH,
++                                       BITFIELD_MASK(PVR_FS_META_SAMPLE_MASK_LENGTH));
++
++   /* No feedback to the ISP: hidden surface removal keeps working. */
++   if (all_samples && !state->has_discards && !has_depth_feedback) {
++      state->fs->uses.discard = false;
++      state->fs->uses.depth_feedback = false;
++      return false;
++   }
++
++   if (!state->has_sample_check && !all_samples) {
+       b->cursor = nir_after_instr(&state->last_discard_store->instr);
+ 
+       nir_def *smp_msk = nir_ishl(b, nir_imm_int(b, 1), nir_load_sample_id(b));
+@@ -673,17 +710,23 @@ static bool lower_demote_samples(nir_builder *b,
+    return true;
+ }
+ 
+-bool pco_nir_lower_alpha_to_coverage(nir_shader *shader)
++bool pco_nir_lower_alpha_to_coverage(nir_shader *shader, pco_fs_data *fs)
+ {
++   if (fs_meta_is(fs,
++                  PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET,
++                  PVR_FS_META_ALPHA_TO_COVERAGE_LENGTH,
++                  0))
++      return false;
++
+    nir_builder b = nir_builder_create(nir_shader_get_entrypoint(shader));
+    b.cursor =
+       nir_before_block(nir_start_block(nir_shader_get_entrypoint(shader)));
+    nir_def *a2c_enabled = nir_ine_imm(
+       &b,
+-      nir_ubitfield_extract_imm(&b,
+-                                nir_load_fs_meta_pco(&b),
+-                                PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET,
+-                                PVR_FS_META_ALPHA_TO_COVERAGE_LENGTH),
++      fs_meta_field(&b,
++                    fs,
++                    PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET,
++                    PVR_FS_META_ALPHA_TO_COVERAGE_LENGTH),
+       0);
+ 
+    nir_lower_alpha_to_coverage(shader, true, a2c_enabled);
+@@ -698,8 +741,10 @@ bool pco_nir_lower_alpha_to_coverage(nir_shader *shader)
+ 
+ static bool lower_alpha_to_one(nir_builder *b,
+                                nir_intrinsic_instr *intr,
+-                               UNUSED void *cb_data)
++                               void *cb_data)
+ {
++   const struct pfo_state *state = cb_data;
++
+    if (intr->intrinsic != nir_intrinsic_store_output)
+       return false;
+ 
+@@ -720,10 +765,10 @@ static bool lower_alpha_to_one(nir_builder *b,
+ 
+    nir_def *alpha_to_one_enabled =
+       nir_ine_imm(b,
+-                  nir_ubitfield_extract_imm(b,
+-                                            nir_load_fs_meta_pco(b),
+-                                            PVR_FS_META_ALPHA_TO_ONE_OFFSET,
+-                                            PVR_FS_META_ALPHA_TO_ONE_LENGTH),
++                  fs_meta_field(b,
++                                state->fs,
++                                PVR_FS_META_ALPHA_TO_ONE_OFFSET,
++                                PVR_FS_META_ALPHA_TO_ONE_LENGTH),
+                   0);
+ 
+    nir_def *alpha = nir_bcsel(b,
+@@ -748,18 +793,20 @@ static bool is_load_sample_mask(const nir_instr *instr,
+ 
+ static bool lower_load_sample_mask(nir_builder *b,
+                                    nir_intrinsic_instr *intr,
+-                                   UNUSED void *cb_data)
++                                   void *cb_data)
+ {
++   const struct pfo_state *state = cb_data;
++
+    if (intr->intrinsic != nir_intrinsic_load_sample_mask_in)
+       return false;
+ 
+    b->cursor = nir_before_instr(&intr->instr);
+ 
+    nir_def *smp_msk =
+-      nir_ubitfield_extract_imm(b,
+-                                nir_load_fs_meta_pco(b),
+-                                PVR_FS_META_SAMPLE_MASK_OFFSET,
+-                                PVR_FS_META_SAMPLE_MASK_LENGTH);
++      fs_meta_field(b,
++                    state->fs,
++                    PVR_FS_META_SAMPLE_MASK_OFFSET,
++                    PVR_FS_META_SAMPLE_MASK_LENGTH);
+    smp_msk = nir_iand(b, smp_msk, nir_load_savmsk_vm_pco(b));
+    nir_def_rewrite_uses(&intr->def, smp_msk);
+    nir_instr_remove(&intr->instr);
+@@ -844,7 +891,11 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
+    /* TODO: instead of doing multiple passes, probably better to just cache all
+     * the stores
+     */
+-   if (!shader->info.internal) {
++   if (!shader->info.internal &&
++       !fs_meta_is(fs,
++                   PVR_FS_META_ALPHA_TO_ONE_OFFSET,
++                   PVR_FS_META_ALPHA_TO_ONE_LENGTH,
++                   0)) {
+       progress |= nir_shader_intrinsics_pass(shader,
+                                              lower_alpha_to_one,
+                                              nir_metadata_control_flow,
+@@ -877,7 +928,7 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
+    progress |= nir_shader_intrinsics_pass(shader,
+                                           lower_load_sample_mask,
+                                           nir_metadata_control_flow,
+-                                          NULL);
++                                          &state);
+ 
+    util_dynarray_fini(&state.stores);
+    util_dynarray_fini(&state.loads);
+diff --git a/src/imagination/pco/pco_nir_tex.c b/src/imagination/pco/pco_nir_tex.c
+index d72aa9b..d16c912 100644
+--- a/src/imagination/pco/pco_nir_tex.c
++++ b/src/imagination/pco/pco_nir_tex.c
+@@ -344,14 +344,17 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
+       smp_flags.wrt = true;
+    }
+ 
+-   /* Pad out the rest of the data words. */
++   /* Pad the data words only up to a valid vector size:
++    * every word is an instruction and a register in the shader.
++    */
+    assert(count <= NIR_MAX_VEC_COMPONENTS);
+ 
+    nir_def *undef = nir_undef(b, 1, 32);
+-   for (unsigned c = count; c < ARRAY_SIZE(comps); ++c)
+-      comps[c] = undef;
++   unsigned padded_count = count;
++   while (!nir_num_components_valid(padded_count))
++      comps[padded_count++] = undef;
+ 
+-   nir_def *smp_data = nir_vec(b, comps, ARRAY_SIZE(comps));
++   nir_def *smp_data = nir_vec(b, comps, padded_count);
+ 
+    if (params->sample_coeffs) {
+       assert(!params->sample_raw);
+diff --git a/src/imagination/pco/pco_opt.c b/src/imagination/pco/pco_opt.c
+index 620b990..9f90ed1 100644
+--- a/src/imagination/pco/pco_opt.c
++++ b/src/imagination/pco/pco_opt.c
+@@ -250,9 +250,24 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
+     * Make sure to check in can_back_prop_instr when implementing this.
+     * We're fine for now since mov has no settable dest mods.
+     */
+-   if (use->instr->op != PCO_OP_MOV || pco_ref_has_mods_set(*use->psrc))
++   if (pco_ref_has_mods_set(*use->psrc))
+       return false;
+ 
++   /* fadd.sat x, 0 is a mov that saturates. */
++   if (use->instr->op == PCO_OP_FADD) {
++      if (!pco_instr_get_sat(use->instr) || use->psrc != &use->instr->src[0] ||
++          !pco_refs_are_equal(use->instr->src[1], pco_zero, true)) {
++         return false;
++      }
++
++      if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
++          instr->op != PCO_OP_FMAD) {
++         return false;
++      }
++   } else if (use->instr->op != PCO_OP_MOV) {
++      return false;
++   }
++
+    if (!can_back_prop_instr(instr, use->instr))
+       return false;
+ 
+@@ -539,6 +554,171 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
+    return progress;
+ }
+ 
++static inline bool is_plain_copy(const pco_instr *instr)
++{
++   return (instr->op == PCO_OP_MOV || instr->op == PCO_OP_MBYP) &&
++          pco_instr_get_rpt(instr) <= 1 &&
++          pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX &&
++          !pco_instr_get_end(instr) && !pco_instr_get_atom(instr) &&
++          !pco_instr_get_olchk(instr) &&
++          !pco_ref_has_mods_set(instr->dest[0]) &&
++          !pco_ref_has_mods_set(instr->src[0]);
++}
++
++static inline bool uses_vreg(const pco_instr *instr, pco_ref vreg)
++{
++   pco_foreach_instr_dest_vreg (pdest, instr) {
++      if (pdest->val == vreg.val)
++         return true;
++   }
++
++   pco_foreach_instr_src_vreg (psrc, instr) {
++      if (psrc->val == vreg.val)
++         return true;
++   }
++
++   return false;
++}
++
++/** \brief Uses a virtual register directly in place of a copy of it. */
++static bool try_prop_vreg_load(pco_instr *copy, unsigned *num_uses)
++{
++   pco_ref ssa = copy->dest[0];
++   pco_ref vreg = copy->src[0];
++   bool progress = false;
++
++   list_for_each_entry_from (pco_instr,
++                             instr,
++                             copy->link.next,
++                             &copy->parent_block->instrs,
++                             link) {
++      /* Vectors keep their sources alive for longer, leave the copy. */
++      if (instr->op != PCO_OP_VEC && instr->op != PCO_OP_COMP) {
++         pco_foreach_instr_src_ssa (psrc, instr) {
++            if (psrc->val != ssa.val || !can_fwd_prop_src(instr, psrc, &vreg))
++               continue;
++
++            pco_ref repl = vreg;
++            pco_ref_xfer_mods(&repl, psrc, false);
++            *psrc = repl;
++            --num_uses[ssa.val];
++            progress = true;
++         }
++      }
++
++      bool written = false;
++      pco_foreach_instr_dest_vreg (pdest, instr) {
++         written |= pdest->val == vreg.val;
++      }
++
++      if (written)
++         break;
++   }
++
++   if (!num_uses[ssa.val]) {
++      pco_instr_delete(copy);
++      progress = true;
++   }
++
++   return progress;
++}
++
++/** \brief Writes a value directly to the virtual register it is copied to. */
++static bool try_prop_vreg_store(pco_instr *copy, const unsigned *num_uses)
++{
++   pco_ref vreg = copy->dest[0];
++   pco_ref ssa = copy->src[0];
++
++   if (num_uses[ssa.val] != 1)
++      return false;
++
++   list_for_each_entry_from_rev (pco_instr,
++                                 instr,
++                                 copy->link.prev,
++                                 &copy->parent_block->instrs,
++                                 link) {
++      if (instr->num_dests == 1 && pco_ref_is_ssa(instr->dest[0]) &&
++          instr->dest[0].val == ssa.val) {
++         switch (instr->op) {
++         case PCO_OP_FADD:
++         case PCO_OP_FMUL:
++         case PCO_OP_FMAD:
++         case PCO_OP_MBYP:
++         case PCO_OP_MIN:
++         case PCO_OP_MAX:
++         case PCO_OP_CSEL:
++         case PCO_OP_PSEL:
++         case PCO_OP_SCMP:
++         case PCO_OP_BCMP:
++         case PCO_OP_LOGICAL:
++            break;
++
++         default:
++            return false;
++         }
++
++         if (pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX ||
++             pco_instr_get_rpt(instr) > 1) {
++            return false;
++         }
++
++         instr->dest[0] = vreg;
++         pco_instr_delete(copy);
++         return true;
++      }
++
++      if (uses_vreg(instr, vreg))
++         return false;
++   }
++
++   return false;
++}
++
++/**
++ * \brief Removes copies from and to virtual registers inside a block.
++ *
++ * \param[in,out] shader PCO shader.
++ * \return True if the pass made progress.
++ */
++bool pco_opt_vreg_copies(pco_shader *shader)
++{
++   bool progress = false;
++
++   pco_foreach_func_in_shader (func, shader) {
++      unsigned *num_uses =
++         rzalloc_array_size(NULL, sizeof(*num_uses), func->next_ssa);
++
++      pco_foreach_instr_in_func (instr, func) {
++         pco_foreach_instr_src_ssa (psrc, instr) {
++            ++num_uses[psrc->val];
++         }
++      }
++
++      pco_foreach_vreg_ssa_if_in_func (pif, func) {
++         if (pco_ref_is_ssa(pif->cond))
++            ++num_uses[pif->cond.val];
++      }
++
++      pco_foreach_instr_in_func_safe (instr, func) {
++         if (is_plain_copy(instr) && pco_ref_is_ssa(instr->dest[0]) &&
++             pco_ref_is_vreg(instr->src[0])) {
++            progress |= try_prop_vreg_load(instr, num_uses);
++         }
++      }
++
++      pco_foreach_instr_in_func_safe (instr, func) {
++         if (is_plain_copy(instr) && pco_ref_is_vreg(instr->dest[0]) &&
++             pco_ref_is_ssa(instr->src[0])) {
++            progress |= try_prop_vreg_store(instr, num_uses);
++         }
++      }
++
++      ralloc_free(num_uses);
++   }
++
++   return progress;
++}
++
+ /**
+  * \brief Performs shader optimizations.
+  *
+diff --git a/src/imagination/pco/pco_trans_nir.c b/src/imagination/pco/pco_trans_nir.c
+index a7cac05..da082e7 100644
+--- a/src/imagination/pco/pco_trans_nir.c
++++ b/src/imagination/pco/pco_trans_nir.c
+@@ -953,7 +953,7 @@ static pco_instr *trans_load_common_store(trans_ctx *tctx,
+       assert(offset < range->count);
+ 
+       pco_ref src = pco_ref_hwreg_vec(range->start + offset, reg_class, chans);
+-      return pco_mbyp(&tctx->b, dest, src, .rpt = chans);
++      return pco_mov(&tctx->b, dest, src, .rpt = chans);
+    }
+ 
+    pco_ref src_base = pco_ref_hwreg_vec(range->start, reg_class, chans);
+@@ -1207,6 +1207,44 @@ static pco_instr *trans_load_buffer(trans_ctx *tctx,
+ 
+    uint32_t packed_desc = nir_src_comp_as_uint(intr->src[0], 0);
+    unsigned elem = nir_src_comp_as_uint(intr->src[0], 1);
++
++   if (common->preload_ubos && intr->intrinsic == nir_intrinsic_load_ubo &&
++       nir_src_is_const(intr->src[1])) {
++      unsigned offset = nir_src_as_uint(intr->src[1]);
++      unsigned desc_set, binding;
++      pco_unpack_desc(packed_desc, &desc_set, &binding);
++
++      for (unsigned u = 0; u < ARRAY_SIZE(common->ubo_preload); ++u) {
++         const pco_ubo_preload_data *preload = &common->ubo_preload[u];
++         unsigned dword = offset / sizeof(uint32_t);
++
++         if (!preload->range.count || preload->desc_set != desc_set ||
++             preload->binding != binding || preload->elem != elem ||
++             offset % sizeof(uint32_t) || dword < preload->offset ||
++             dword + chans > preload->offset + preload->range.count) {
++            continue;
++         }
++
++         unsigned sh_index = preload->range.start + dword - preload->offset;
++         if (chans <= 4) {
++            pco_ref src =
++               pco_ref_hwreg_vec(sh_index, PCO_REG_CLASS_SHARED, chans);
++            return pco_mov(&tctx->b, dest, src, .rpt = chans);
++         }
++
++         /* An instruction group can be repeated 4 times at most. */
++         pco_ref comps[NIR_MAX_VEC_COMPONENTS];
++         for (unsigned c = 0; c < chans; ++c) {
++            comps[c] = pco_ref_new_ssa32(tctx->func);
++            pco_mov(&tctx->b,
++                    comps[c],
++                    pco_ref_hwreg(sh_index + c, PCO_REG_CLASS_SHARED));
++         }
++
++         return pco_vec(&tctx->b, dest, chans, comps);
++      }
++   }
++
+    unsigned sh_index =
+       fetch_resource_base_reg_packed(common, packed_desc, elem, NULL, NULL);
+ 
+diff --git a/src/imagination/vulkan/pds/pvr_pds.h b/src/imagination/vulkan/pds/pvr_pds.h
+index fe133bc..2f883fb 100644
+--- a/src/imagination/vulkan/pds/pvr_pds.h
++++ b/src/imagination/vulkan/pds/pvr_pds.h
+@@ -928,6 +928,7 @@ struct pvr_pds_descriptor_set {
+ #define PVR_BUFFER_TYPE_SCRATCH_INFO (13)
+ #define PVR_BUFFER_TYPE_SAMPLE_LOCATIONS (14)
+ #define PVR_BUFFER_TYPE_GLOBAL_SHMEM (15)
++#define PVR_BUFFER_TYPE_UBO_PRELOAD (16)
+ #define PVR_BUFFER_TYPE_INVALID (~0)
+ 
+ struct pvr_pds_buffer {
+diff --git a/src/imagination/vulkan/pds/pvr_pipeline_pds.c b/src/imagination/vulkan/pds/pvr_pipeline_pds.c
+index 0b58cba..f0afd5c 100644
+--- a/src/imagination/vulkan/pds/pvr_pipeline_pds.c
++++ b/src/imagination/vulkan/pds/pvr_pipeline_pds.c
+@@ -1617,6 +1617,7 @@ void pvr_pds_generate_descriptor_upload_program(
+       case PVR_BUFFER_TYPE_SPILL_INFO:
+       case PVR_BUFFER_TYPE_SCRATCH_INFO:
+       case PVR_BUFFER_TYPE_SAMPLE_LOCATIONS:
++      case PVR_BUFFER_TYPE_UBO_PRELOAD:
+       case PVR_BUFFER_TYPE_GLOBAL_SHMEM: {
+          struct pvr_const_map_entry_special_buffer *special_buffer_entry;
+ 
+@@ -1633,6 +1634,10 @@ void pvr_pds_generate_descriptor_upload_program(
+             special_buffer_entry->data = buffer->desc_set;
+             break;
+ 
++         case PVR_BUFFER_TYPE_UBO_PRELOAD:
++            special_buffer_entry->data = buffer->buffer_id;
++            break;
++
+          default:
+             break;
+          }
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 921100b..621be4e 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -3136,14 +3136,16 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(
+       }
+ 
+       if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+-         if (graphics_desc_state->sets[desc_set] != set) {
++         if (graphics_desc_state->sets[desc_set] != set ||
++             set_layout->dynamic_buffer_count) {
+             graphics_desc_state->sets[desc_set] = set;
+             graphics_desc_state->dirty_sets |= BITFIELD_BIT(desc_set);
+          }
+       }
+ 
+       if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+-         if (compute_desc_state->sets[desc_set] != set) {
++         if (compute_desc_state->sets[desc_set] != set ||
++             set_layout->dynamic_buffer_count) {
+             compute_desc_state->sets[desc_set] = set;
+             compute_desc_state->dirty_sets |= BITFIELD_BIT(desc_set);
+          }
+@@ -5781,6 +5783,52 @@ static VkResult pvr_setup_descriptor_mappings(
+             break;
+          }
+ 
++         case PVR_BUFFER_TYPE_UBO_PRELOAD: {
++            const pco_ubo_preload_data *preload =
++               &data->common.ubo_preload[special_buff_entry->data];
++            const struct pvr_descriptor_set *descriptor_set =
++               desc_state->sets[preload->desc_set];
++            assert(descriptor_set);
++
++            const struct pvr_descriptor_set_layout_binding *binding =
++               &descriptor_set->layout->bindings[preload->binding];
++            struct pvr_buffer_descriptor desc;
++
++            if (binding->dynamic_buffer_idx != ~0) {
++               desc = descriptor_set->dynamic_buffers
++                         [binding->dynamic_buffer_idx + preload->elem];
++            } else {
++               memcpy(&desc,
++                      (const uint8_t *)descriptor_set->mapping +
++                         binding->offset + preload->elem * binding->stride,
++                      sizeof(desc));
++            }
++
++            uint64_t addr = desc.addr + desc.offset +
++                            preload->offset * sizeof(uint32_t);
++
++            if (!desc.addr) {
++               /* No buffer: read zeros. */
++               static const uint32_t zeros[PCO_UBO_PRELOAD_MAX_DWORDS];
++               struct pvr_suballoc_bo *zeros_bo;
++
++               result = pvr_arch_cmd_buffer_upload_general(cmd_buffer,
++                                                           zeros,
++                                                           sizeof(zeros),
++                                                           &zeros_bo);
++               if (result != VK_SUCCESS)
++                  return result;
++
++               addr = zeros_bo->dev_addr.addr;
++            }
++
++            PVR_WRITE(qword_buffer,
++                      addr,
++                      special_buff_entry->const_offset,
++                      pds_info->data_size_in_dwords);
++            break;
++         }
++
+          case PVR_BUFFER_TYPE_BLEND_CONSTS: {
+             const struct vk_color_blend_state *cb =
+                &cmd_buffer->vk.dynamic_graphics_state.cb;
+diff --git a/src/imagination/vulkan/pvr_arch_device.c b/src/imagination/vulkan/pvr_arch_device.c
+index ddb0800..841eb0e 100644
+--- a/src/imagination/vulkan/pvr_arch_device.c
++++ b/src/imagination/vulkan/pvr_arch_device.c
+@@ -31,6 +31,7 @@
+ #include "pvr_query.h"
+ #include "pvr_queue.h"
+ #include "pvr_robustness.h"
++#include "pvr_rt_dataset.h"
+ #include "pvr_tex_state.h"
+ 
+ #define PVR_GLOBAL_FREE_LIST_INITIAL_SIZE (2U * 1024U * 1024U)
+@@ -754,6 +755,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
+       goto err_vk_device_finish;
+ 
+    pvr_bo_cache_init(device);
++   pvr_rt_dataset_cache_init(device);
+ 
+    pvr_bo_suballocator_init(&device->suballoc_general,
+                             device->heaps.general_heap,
+@@ -897,6 +899,7 @@ err_pvr_free_nop_program:
+    pvr_bo_suballoc_free(device->nop_program.usc);
+ 
+ err_pvr_free_list_destroy:
++   pvr_rt_dataset_cache_fini(device);
+    pvr_free_list_destroy(device->global_free_list);
+ 
+ err_dec_device_count:
+@@ -961,6 +964,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
+    pvr_bo_suballoc_free(device->pds_compute_fence_program.pvr_bo);
+    pvr_bo_suballoc_free(device->nop_program.pds.pvr_bo);
+    pvr_bo_suballoc_free(device->nop_program.usc);
++   pvr_rt_dataset_cache_fini(device);
+    pvr_free_list_destroy(device->global_free_list);
+    pvr_arch_eot_cache_fini(device);
+    pvr_bo_suballocator_fini(&device->suballoc_vis_test);
+diff --git a/src/imagination/vulkan/pvr_arch_job_render.c b/src/imagination/vulkan/pvr_arch_job_render.c
+index 9948440..b66a20d 100644
+--- a/src/imagination/vulkan/pvr_arch_job_render.c
++++ b/src/imagination/vulkan/pvr_arch_job_render.c
+@@ -640,6 +640,11 @@ VkResult pvr_arch_render_target_dataset_create(
+    assert(height <= rogue_get_render_size_max_y(dev_info));
+    assert(layers > 0 && layers <= PVR_MAX_FRAMEBUFFER_LAYERS);
+ 
++   *rt_dataset_out =
++      pvr_rt_dataset_cache_take(device, width, height, samples, layers);
++   if (*rt_dataset_out)
++      return VK_SUCCESS;
++
+    pvr_arch_rt_mtile_info_init(dev_info, &mtile_info, width, height, samples);
+ 
+    rt_dataset = vk_zalloc(&device->vk.alloc,
+diff --git a/src/imagination/vulkan/pvr_arch_pipeline.c b/src/imagination/vulkan/pvr_arch_pipeline.c
+index a376975..0a5cbf4 100644
+--- a/src/imagination/vulkan/pvr_arch_pipeline.c
++++ b/src/imagination/vulkan/pvr_arch_pipeline.c
+@@ -545,6 +545,20 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
+       };
+    }
+ 
++   for (unsigned u = 0; u < ARRAY_SIZE(data->common.ubo_preload); ++u) {
++      const pco_range *range = &data->common.ubo_preload[u].range;
++
++      if (!range->count)
++         continue;
++
++      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
++         .type = PVR_BUFFER_TYPE_UBO_PRELOAD,
++         .size_in_dwords = range->count,
++         .destination = range->start,
++         .buffer_id = u,
++      };
++   }
++
+    if (stage == MESA_SHADER_FRAGMENT && data->fs.blend_consts.count > 0) {
+       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+          .type = PVR_BUFFER_TYPE_BLEND_CONSTS,
+@@ -2459,6 +2473,11 @@ static void pvr_init_descriptors(pco_data *data,
+ 
+    data->common.null_descriptor = device->vk.enabled_features.nullDescriptor;
+ 
++   if (pvr_fast_shaders()) {
++      data->common.robust_buffer_access = false;
++      data->common.null_descriptor = false;
++   }
++
+    data->common.image_2d_view_of_3d =
+       device->vk.enabled_features.image2DViewOf3D;
+ 
+@@ -2619,6 +2638,16 @@ static void pvr_setup_descriptors(pco_data *data,
+       data->common.shareds += count;
+    }
+ 
++   for (unsigned u = 0; u < ARRAY_SIZE(data->common.ubo_preload); ++u) {
++      pco_range *range = &data->common.ubo_preload[u].range;
++
++      if (!range->count)
++         continue;
++
++      range->start = data->common.shareds;
++      data->common.shareds += range->count;
++   }
++
+    if (data->common.uses.point_sampler) {
+       data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+       data->common.point_sampler = (pco_range){
+@@ -2708,6 +2737,42 @@ pvr_preprocess_shader_data(pco_data *data,
+          data->fs.meta_present.color_write_enable = true;
+       }
+ 
++      /* State that cannot change later: the shader needs no code for it. */
++      data->fs.meta_known = 0;
++      data->fs.meta_value = 0;
++      if (state->ms) {
++         if (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK)) {
++            uint16_t sample_mask = state->ms->sample_mask;
++
++            if (!BITSET_TEST(state->dynamic,
++                             MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES))
++               sample_mask |=
++                  ~BITFIELD_MASK(MAX2(state->ms->rasterization_samples, 1));
++
++            data->fs.meta_known |=
++               BITFIELD_RANGE(PVR_FS_META_SAMPLE_MASK_OFFSET,
++                              PVR_FS_META_SAMPLE_MASK_LENGTH);
++            data->fs.meta_value |= (uint32_t)sample_mask
++                                   << PVR_FS_META_SAMPLE_MASK_OFFSET;
++         }
++
++         if (!BITSET_TEST(state->dynamic,
++                          MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE)) {
++            data->fs.meta_known |=
++               BITFIELD_BIT(PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET);
++            data->fs.meta_value |= (uint32_t)state->ms->alpha_to_coverage_enable
++                                   << PVR_FS_META_ALPHA_TO_COVERAGE_OFFSET;
++         }
++
++         if (!BITSET_TEST(state->dynamic,
++                          MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE)) {
++            data->fs.meta_known |=
++               BITFIELD_BIT(PVR_FS_META_ALPHA_TO_ONE_OFFSET);
++            data->fs.meta_value |= (uint32_t)state->ms->alpha_to_one_enable
++                                   << PVR_FS_META_ALPHA_TO_ONE_OFFSET;
++         }
++      }
++
+       /* TODO: push consts, dynamic state, etc. */
+       break;
+    }
+@@ -2720,6 +2785,9 @@ pvr_preprocess_shader_data(pco_data *data,
+       UNREACHABLE("");
+    }
+ 
++   data->common.preload_ubos =
++      nir->info.stage != MESA_SHADER_COMPUTE && pvr_fast_shaders();
++
+    pvr_init_descriptors(data, nir, layout);
+ 
+    /* TODO: common things, like large constants being put into shareds. */
+diff --git a/src/imagination/vulkan/pvr_bo.c b/src/imagination/vulkan/pvr_bo.c
+index b789474..aef048a 100644
+--- a/src/imagination/vulkan/pvr_bo.c
++++ b/src/imagination/vulkan/pvr_bo.c
+@@ -321,7 +321,7 @@ static inline void pvr_bo_free_bo(const struct pvr_device *const device,
+    vk_free(&device->vk.alloc, ptr);
+ }
+ 
+-#define PVR_BO_CACHE_MAX_SIZE (4U * 1024U * 1024U)
++#define PVR_BO_CACHE_MAX_SIZE (12U * 1024U * 1024U)
+ #define PVR_BO_CACHE_MAX_BO_SIZE (1U * 1024U * 1024U)
+ 
+ static void pvr_bo_destroy(struct pvr_device *device, struct pvr_bo *pvr_bo);
+diff --git a/src/imagination/vulkan/pvr_device.h b/src/imagination/vulkan/pvr_device.h
+index 4d01ce1..a876b25 100644
+--- a/src/imagination/vulkan/pvr_device.h
++++ b/src/imagination/vulkan/pvr_device.h
+@@ -150,6 +150,12 @@ struct pvr_device {
+ 
+    struct pvr_border_color_table *border_color_table;
+ 
++   struct {
++      simple_mtx_t mtx;
++      struct list_head free;
++      uint32_t count;
++   } rt_dataset_cache;
++
+    simple_mtx_t rs_mtx;
+    struct list_head render_states;
+ };
+diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
+index 51af21a..dc6ece2 100644
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include "pvr_physical_device.h"
++#include "util/u_debug.h"
+ 
+ #include <sys/sysmacros.h>
+ 
+@@ -184,7 +185,7 @@ static void pvr_physical_device_get_supported_extensions(
+       .KHR_vertex_attribute_divisor = true,
+       .KHR_workgroup_memory_explicit_layout = true,
+       .EXT_border_color_swizzle = true,
+-      .EXT_color_write_enable = true,
++      .EXT_color_write_enable = !pvr_fast_shaders(),
+       .EXT_custom_border_color = true,
+       .EXT_debug_marker = true,
+       .EXT_depth_clamp_zero_one = true,
+@@ -388,7 +389,7 @@ static void pvr_physical_device_get_supported_features(
+       .uniformBufferStandardLayout = true,
+ 
+       /* VK_EXT_color_write_enable */
+-      .colorWriteEnable = true,
++      .colorWriteEnable = !pvr_fast_shaders(),
+ 
+       /* Vulkan 1.3 / VK_EXT_extended_dynamic_state */
+       .extendedDynamicState = true,
+@@ -1360,3 +1361,10 @@ get_custom_border_color_samplers(const struct pvr_device_info *dev_info)
+    assert(dev_info->ident.arch == PVR_DEVICE_ARCH_ROGUE);
+    return PVR_BORDER_COLOR_TABLE_NR_CUSTOM_ENTRIES;
+ }
++
++DEBUG_GET_ONCE_BOOL_OPTION(fast_shaders, "PVR_FAST_SHADERS", false)
++
++bool pvr_fast_shaders(void)
++{
++   return debug_get_option_fast_shaders();
++}
+diff --git a/src/imagination/vulkan/pvr_physical_device.h b/src/imagination/vulkan/pvr_physical_device.h
+index 20f410b..cfb8430 100644
+--- a/src/imagination/vulkan/pvr_physical_device.h
++++ b/src/imagination/vulkan/pvr_physical_device.h
+@@ -113,4 +113,10 @@ void pvr_physical_device_destroy(struct vk_physical_device *vk_pdevice);
+ void pvr_physical_device_free_pipeline_cache(
+    struct pvr_physical_device *const pdevice);
+ 
++/* PVR_FAST_SHADERS=1: for trusted programs, no code in the shaders for null descriptors,
++ * out of bounds buffers and dynamic color write enable. On the small cores it costs more
++ * than the shader itself.
++ */
++bool pvr_fast_shaders(void);
++
+ #endif /* PVR_PHYSICAL_DEVICE_H */
+diff --git a/src/imagination/vulkan/pvr_rt_dataset.c b/src/imagination/vulkan/pvr_rt_dataset.c
+index 8f110ce..f8a2d3c 100644
+--- a/src/imagination/vulkan/pvr_rt_dataset.c
++++ b/src/imagination/vulkan/pvr_rt_dataset.c
+@@ -60,7 +60,83 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset)
+    rt_dataset->vheap_rtc_bo = NULL;
+ }
+ 
++#define PVR_RT_DATASET_CACHE_MAX 24
++
++static void pvr_rt_dataset_really_destroy(struct pvr_rt_dataset *rt_dataset);
++
++void pvr_rt_dataset_cache_init(struct pvr_device *device)
++{
++   simple_mtx_init(&device->rt_dataset_cache.mtx, mtx_plain);
++   list_inithead(&device->rt_dataset_cache.free);
++   device->rt_dataset_cache.count = 0;
++}
++
++void pvr_rt_dataset_cache_fini(struct pvr_device *device)
++{
++   list_for_each_entry_safe (struct pvr_rt_dataset,
++                             rt_dataset,
++                             &device->rt_dataset_cache.free,
++                             cache_link) {
++      list_del(&rt_dataset->cache_link);
++      pvr_rt_dataset_really_destroy(rt_dataset);
++   }
++
++   simple_mtx_destroy(&device->rt_dataset_cache.mtx);
++}
++
++struct pvr_rt_dataset *pvr_rt_dataset_cache_take(struct pvr_device *device,
++                                                 uint32_t width,
++                                                 uint32_t height,
++                                                 uint32_t samples,
++                                                 uint32_t layers)
++{
++   struct pvr_rt_dataset *found = NULL;
++
++   simple_mtx_lock(&device->rt_dataset_cache.mtx);
++   list_for_each_entry (struct pvr_rt_dataset,
++                        rt_dataset,
++                        &device->rt_dataset_cache.free,
++                        cache_link) {
++      if (rt_dataset->width == width && rt_dataset->height == height &&
++          rt_dataset->samples == samples && rt_dataset->layers == layers) {
++         list_del(&rt_dataset->cache_link);
++         device->rt_dataset_cache.count--;
++         found = rt_dataset;
++         break;
++      }
++   }
++   simple_mtx_unlock(&device->rt_dataset_cache.mtx);
++
++   return found;
++}
++
+ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset)
++{
++   struct pvr_device *device = rt_dataset->device;
++   struct pvr_rt_dataset *oldest = NULL;
++
++   /* A geometry job without its fragment job: not in a known state. */
++   if (rt_dataset->need_frag) {
++      pvr_rt_dataset_really_destroy(rt_dataset);
++      return;
++   }
++
++   simple_mtx_lock(&device->rt_dataset_cache.mtx);
++   list_add(&rt_dataset->cache_link, &device->rt_dataset_cache.free);
++   if (++device->rt_dataset_cache.count > PVR_RT_DATASET_CACHE_MAX) {
++      oldest = list_last_entry(&device->rt_dataset_cache.free,
++                               struct pvr_rt_dataset,
++                               cache_link);
++      list_del(&oldest->cache_link);
++      device->rt_dataset_cache.count--;
++   }
++   simple_mtx_unlock(&device->rt_dataset_cache.mtx);
++
++   if (oldest)
++      pvr_rt_dataset_really_destroy(oldest);
++}
++
++static void pvr_rt_dataset_really_destroy(struct pvr_rt_dataset *rt_dataset)
+ {
+    struct pvr_device *device = rt_dataset->device;
+ 
+diff --git a/src/imagination/vulkan/pvr_rt_dataset.h b/src/imagination/vulkan/pvr_rt_dataset.h
+index c0e56aa..b7f47b4 100644
+--- a/src/imagination/vulkan/pvr_rt_dataset.h
++++ b/src/imagination/vulkan/pvr_rt_dataset.h
+@@ -24,6 +24,9 @@ struct pvr_winsys_rt_dataset;
+ struct pvr_rt_dataset {
+    struct pvr_device *device;
+ 
++   /* Link in pvr_device::rt_dataset_cache, when not in use. */
++   struct list_head cache_link;
++
+    /* RT dataset information */
+    uint32_t width;
+    uint32_t height;
+@@ -70,6 +73,17 @@ void pvr_rt_vheap_rtc_data_fini(struct pvr_rt_dataset *rt_dataset);
+ 
+ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset);
+ 
++/* With dynamic rendering every render makes and destroys its own dataset, but making one costs
++ * more than a small render: the free ones are kept for the next render of the same size.
++ */
++void pvr_rt_dataset_cache_init(struct pvr_device *device);
++void pvr_rt_dataset_cache_fini(struct pvr_device *device);
++struct pvr_rt_dataset *pvr_rt_dataset_cache_take(struct pvr_device *device,
++                                                 uint32_t width,
++                                                 uint32_t height,
++                                                 uint32_t samples,
++                                                 uint32_t layers);
++
+ static inline void
+ pvr_render_targets_datasets_destroy(struct pvr_render_target *render_target)
+ {

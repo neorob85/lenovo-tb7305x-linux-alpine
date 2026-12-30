@@ -1,0 +1,3020 @@
+media: mediatek: add the H.264 decoder of the MT6739
+
+Stateful V4L2 memory-to-memory decoder, up to 1920x1088: Baseline (without FMO, ASO and SP), Main and
+High 8 bit 4:2:0, frames, fields and MBAFF. NV12 or the tiled MM21. The driver has the headers, the
+order of the pictures and the references; the hardware does the rest. Needs no firmware.
+
+---
+diff --git a/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
+index 9f12d2b..f724e00 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6739-lenovo-tb7305x.dts
+@@ -366,6 +366,10 @@
+ 	status = "okay";
+ };
+ 
++&vdec {
++	status = "okay";
++};
++
+ &gpu {
+ 	status = "okay";
+ };
+diff --git a/arch/arm64/boot/dts/mediatek/mt6739.dtsi b/arch/arm64/boot/dts/mediatek/mt6739.dtsi
+index fb27f48..028181a 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6739.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6739.dtsi
+@@ -333,6 +333,13 @@
+ 					#power-domain-cells = <0>;
+ 				};
+ 
++				power-domain@MT6739_POWER_DOMAIN_VEN {
++					reg = <MT6739_POWER_DOMAIN_VEN>;
++					clocks = <&topckgen CLK_TOP_MM_SEL>;
++					clock-names = "mm";
++					#power-domain-cells = <0>;
++				};
++
+ 				power-domain@MT6739_POWER_DOMAIN_MFG0 {
+ 					reg = <MT6739_POWER_DOMAIN_MFG0>;
+ 					clocks = <&topckgen CLK_TOP_MFG_SEL>;
+@@ -470,6 +477,18 @@
+ 			status = "disabled";
+ 		};
+ 
++		vdec: video-decoder@17040000 {
++			compatible = "mediatek,mt6739-vdec";
++			reg = <0 0x17040000 0 0x10000>,
++			      <0 0x17000000 0 0x1000>,
++			      <0 0x17010000 0 0x1000>,
++			      <0 0x14000000 0 0x1000>;
++			reg-names = "vdec", "gcon", "larb", "mmsys";
++			interrupts = <GIC_SPI 215 IRQ_TYPE_LEVEL_LOW>;
++			power-domains = <&spm MT6739_POWER_DOMAIN_VEN>;
++			status = "disabled";
++		};
++
+ 		display: display@1400a000 {
+ 			compatible = "mediatek,mt6739-dbi-display";
+ 			reg = <0 0x1400a000 0 0x1000>,
+diff --git a/drivers/media/platform/mediatek/Kconfig b/drivers/media/platform/mediatek/Kconfig
+index 05e205d..d00695b 100644
+--- a/drivers/media/platform/mediatek/Kconfig
++++ b/drivers/media/platform/mediatek/Kconfig
+@@ -7,4 +7,5 @@ source "drivers/media/platform/mediatek/mdp/Kconfig"
+ source "drivers/media/platform/mediatek/vcodec/Kconfig"
+ source "drivers/media/platform/mediatek/vpu/Kconfig"
+ source "drivers/media/platform/mediatek/mdp3/Kconfig"
++source "drivers/media/platform/mediatek/mt6739-vdec/Kconfig"
+ source "drivers/media/platform/mediatek/tb7305x-cam/Kconfig"
+diff --git a/drivers/media/platform/mediatek/Makefile b/drivers/media/platform/mediatek/Makefile
+index a99172b..436e2a4 100644
+--- a/drivers/media/platform/mediatek/Makefile
++++ b/drivers/media/platform/mediatek/Makefile
+@@ -4,4 +4,5 @@ obj-y += mdp/
+ obj-y += vcodec/
+ obj-y += vpu/
+ obj-y += mdp3/
++obj-y += mt6739-vdec/
+ obj-y += tb7305x-cam/
+diff --git a/drivers/media/platform/mediatek/mt6739-vdec/Kconfig b/drivers/media/platform/mediatek/mt6739-vdec/Kconfig
+new file mode 100644
+index 0000000..1a1f98f
+--- /dev/null
++++ b/drivers/media/platform/mediatek/mt6739-vdec/Kconfig
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config VIDEO_MT6739_VDEC
++	tristate "H.264 decoder of the MediaTek MT6739"
++	depends on VIDEO_DEV && OF
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	select MFD_SYSCON
++	select V4L2_MEM2MEM_DEV
++	select VIDEOBUF2_DMA_CONTIG
++	select VIDEOBUF2_VMALLOC
++	help
++	  Hardware H.264 decoder of the MT6739 (up to 1920x1088, also interlaced), as a
++	  stateful V4L2 memory-to-memory device: FFmpeg uses it as h264_v4l2m2m.
+diff --git a/drivers/media/platform/mediatek/mt6739-vdec/Makefile b/drivers/media/platform/mediatek/mt6739-vdec/Makefile
+new file mode 100644
+index 0000000..8e5ced5
+--- /dev/null
++++ b/drivers/media/platform/mediatek/mt6739-vdec/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-only
++mt6739-vdec-y := vdec-drv.o vdec-h264.o vdec-hw.o
++obj-$(CONFIG_VIDEO_MT6739_VDEC) += mt6739-vdec.o
+diff --git a/drivers/media/platform/mediatek/mt6739-vdec/vdec-drv.c b/drivers/media/platform/mediatek/mt6739-vdec/vdec-drv.c
+new file mode 100644
+index 0000000..0761720
+--- /dev/null
++++ b/drivers/media/platform/mediatek/mt6739-vdec/vdec-drv.c
+@@ -0,0 +1,1038 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * H.264 decoder of the MediaTek MT6739: V4L2 stateful memory-to-memory device.
++ *
++ * Every buffer of the OUTPUT queue holds one access unit (headers included, with start
++ * codes). The hardware writes tiled frames in memory of the driver, where the references
++ * stay; the CAPTURE buffers receive a linear copy when the picture must be shown, so the
++ * application can keep them as long as it wants.
++ */
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-ioctl.h>
++#include <media/videobuf2-dma-contig.h>
++#include <media/videobuf2-vmalloc.h>
++#include "vdec.h"
++
++#define SRC_SIZE_MIN	SZ_256K
++#define SRC_SIZE_MAX	SZ_4M
++#define HEADER_MAX	4096		/* bytes of a slice where its header must end */
++#define TAIL		16
++
++static const struct v4l2_event last_event = { .type = V4L2_EVENT_EOS };
++
++static inline struct vdec_ctx *to_ctx(struct file *file)
++{
++	return container_of(file_to_v4l2_fh(file), struct vdec_ctx, fh);
++}
++
++/* ------------------------------------------------------------------ memory */
++
++static void free_frames(struct vdec_ctx *c)
++{
++	struct device *dev = c->vd->dev;
++	int i;
++
++	h264_dpb_clear(c);
++	c->fifo_len = 0;
++	for (i = 0; i < VDEC_MAX_FRAMES; i++) {
++		struct vdec_frame *f = &c->frames[i];
++
++		if (f->va)
++			dma_free_noncoherent(dev, c->frame_size, f->va, f->pa, DMA_BIDIRECTIONAL);
++		if (f->mv)
++			dma_free_coherent(dev, c->mv_size, f->mv, f->mv_pa);
++		memset(f, 0, sizeof(*f));
++	}
++	c->nframes = 0;
++}
++
++static int alloc_frames(struct vdec_ctx *c)
++{
++	struct device *dev = c->vd->dev;
++	int i, n = min(c->active.dpb_size + 3, VDEC_MAX_FRAMES);
++	size_t size = c->w * ALIGN(c->h, 32) * 3 / 2;
++	size_t mv = c->w * c->h / 4 + 0x200;
++
++	if (c->nframes == n && c->frame_size == size)
++		return 0;
++	free_frames(c);
++	c->frame_size = size;
++	c->mv_size = mv;
++	for (i = 0; i < n; i++) {
++		struct vdec_frame *f = &c->frames[i];
++
++		f->index = i;
++		f->va = dma_alloc_noncoherent(dev, size, &f->pa, DMA_BIDIRECTIONAL, GFP_KERNEL);
++		if (!f->va)
++			break;
++		f->mv = dma_alloc_coherent(dev, mv, &f->mv_pa, GFP_KERNEL);
++		if (!f->mv) {
++			dma_free_noncoherent(dev, size, f->va, f->pa, DMA_BIDIRECTIONAL);
++			f->va = NULL;
++			break;
++		}
++		c->nframes++;
++	}
++	if (c->nframes < min(c->active.max_num_ref_frames + 2, n)) {
++		dev_err(dev, "not enough contiguous memory for %d frames of %zu bytes\n", n, size);
++		free_frames(c);
++		return -ENOMEM;
++	}
++	return 0;
++}
++
++struct vdec_frame *vdec_free_frame(struct vdec_ctx *c)
++{
++	int i;
++
++	for (i = 0; i < c->nframes; i++)
++		if (!c->frames[i].in_dpb && !c->frames[i].in_fifo)
++			return &c->frames[i];
++	return NULL;
++}
++
++void vdec_show(struct vdec_ctx *c, struct vdec_frame *f, u64 ts, bool error)
++{
++	if (!f || c->fifo_len >= VDEC_MAX_FRAMES)
++		return;
++	f->in_fifo = true;
++	c->fifo[c->fifo_len++] = (struct vdec_out) { f, ts, error };
++}
++
++/* ------------------------------------------------------------------ pictures to the application */
++
++static void detile(u8 *dst, const u8 *src, int w, int h, int th)
++{
++	int x, y, i;
++
++	for (y = 0; y < h; y += th)
++		for (x = 0; x < w; x += 16, src += 16 * th)
++			for (i = 0; i < min(th, h - y); i++)
++				memcpy(dst + (y + i) * w + x, src + i * 16, 16);
++}
++
++static size_t picture_size(struct vdec_ctx *c, u32 fmt)
++{
++	return fmt == V4L2_PIX_FMT_MM21 ? c->w * ALIGN(c->h, 32) * 3 / 2 : c->w * c->h * 3 / 2;
++}
++
++static void copy_picture(struct vdec_ctx *c, struct vdec_frame *f, u8 *dst)
++{
++	u32 luma = c->w * ALIGN(c->h, 32);
++
++	dma_sync_single_for_cpu(c->vd->dev, f->pa, c->frame_size, DMA_FROM_DEVICE);
++	if (c->cap_fmt == V4L2_PIX_FMT_MM21) {
++		memcpy(dst, f->va, luma * 3 / 2);
++	} else {
++		detile(dst, f->va, c->w, c->h, 32);
++		if (c->active.chroma_format_idc)
++			detile(dst + c->w * c->h, f->va + luma, c->w, c->h / 2, 16);
++		else
++			memset(dst + c->w * c->h, 128, c->w * c->h / 2);
++	}
++	dma_sync_single_for_device(c->vd->dev, f->pa, c->frame_size, DMA_FROM_DEVICE);
++}
++
++static void flush_fifo(struct vdec_ctx *c)
++{
++	while (c->fifo_len) {
++		struct vb2_v4l2_buffer *dst = v4l2_m2m_dst_buf_remove(c->fh.m2m_ctx);
++		struct vdec_out o = c->fifo[0];
++		size_t size = picture_size(c, c->cap_fmt);
++
++		if (!dst)
++			return;
++		if (vb2_plane_size(&dst->vb2_buf, 0) >= size) {
++			u64 t = ktime_get_ns();
++
++			copy_picture(c, o.frame, vb2_plane_vaddr(&dst->vb2_buf, 0));
++			c->copy_ns += ktime_get_ns() - t;
++			c->shown++;
++			vb2_set_plane_payload(&dst->vb2_buf, 0, size);
++		} else {
++			o.error = true;
++			vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
++		}
++		dst->vb2_buf.timestamp = o.ts;
++		dst->sequence = c->sequence++;
++		dst->field = V4L2_FIELD_NONE;
++		dst->flags &= ~V4L2_BUF_FLAG_LAST;
++		v4l2_m2m_buf_done(dst, o.error ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
++		o.frame->in_fifo = false;
++		c->fifo_len--;
++		memmove(c->fifo, c->fifo + 1, c->fifo_len * sizeof(c->fifo[0]));
++	}
++}
++
++/* An empty buffer marked "last" closes the sequence. */
++static bool send_last(struct vdec_ctx *c)
++{
++	struct vb2_v4l2_buffer *dst = v4l2_m2m_dst_buf_remove(c->fh.m2m_ctx);
++
++	if (!dst)
++		return false;
++	vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
++	dst->vb2_buf.timestamp = 0;
++	dst->sequence = c->sequence++;
++	dst->field = V4L2_FIELD_NONE;
++	dst->flags |= V4L2_BUF_FLAG_LAST;
++	v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
++	return true;
++}
++
++/* ------------------------------------------------------------------ stream */
++
++static bool same_frames(const struct h264_sps *a, const struct h264_sps *b)
++{
++	return a->mb_w == b->mb_w && a->map_h == b->map_h && a->frame_mbs_only == b->frame_mbs_only &&
++	       a->dpb_size == b->dpb_size && a->crop_l == b->crop_l && a->crop_r == b->crop_r &&
++	       a->crop_t == b->crop_t && a->crop_b == b->crop_b;
++}
++
++/* Takes the format from the SPS. The application learns it with an event. */
++static int activate(struct vdec_ctx *c, const struct h264_sps *s)
++{
++	static const struct v4l2_event ev = {
++		.type = V4L2_EVENT_SOURCE_CHANGE,
++		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
++	};
++	u32 w = s->mb_w * 16, h = s->map_h * 16 * (s->frame_mbs_only ? 1 : 2);
++
++	if (s->chroma_format_idc > 1 || s->bit_depth_luma != 8 || s->bit_depth_chroma != 8 ||
++	    w > VDEC_MAX_W || h > VDEC_MAX_H || w < 64 || h < 64) {
++		dev_err_ratelimited(c->vd->dev, "stream not supported: %ux%u, chroma %u, %u bits\n", w, h,
++				    s->chroma_format_idc, s->bit_depth_luma);
++		return -EOPNOTSUPP;
++	}
++	c->active = *s;
++	c->w = w;
++	c->h = h;
++	c->have_active = true;
++	c->need_idr = true;
++	c->wait_capture = true;
++	__v4l2_ctrl_s_ctrl(c->min_buffers, 1);
++	v4l2_event_queue_fh(&c->fh, &ev);
++	wake_up_all(&c->header_wq);
++	return 0;
++}
++
++/* Next NAL from *pos; returns the first byte after the start code */
++static const u8 *next_nal(const u8 *d, size_t len, size_t *pos, size_t *n)
++{
++	size_t i = *pos, s;
++
++	while (i + 3 <= len && !(d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1))
++		i++;
++	if (i + 3 >= len) {
++		*pos = len;
++		return NULL;
++	}
++	s = i + 3;
++	for (i = s; i + 3 <= len; i++)
++		if (d[i + 2] > 1)
++			i += 2;
++		else if (d[i] == 0 && d[i + 1] == 0)
++			break;
++	if (i + 3 > len)
++		i = len;
++	*pos = i;
++	while (i > s && !d[i - 1])
++		i--;
++	*n = i - s;
++	return d + s;
++}
++
++static int add_slice(struct vdec_ctx *c, const u8 *d, size_t n)
++{
++	size_t need = c->bs_len + n + 3 + TAIL;
++	static const u8 start[3] = { 0, 0, 1 };
++
++	if (need > c->bs_size) {
++		size_t size = ALIGN(max(need, 2 * c->bs_size), SZ_256K);
++		dma_addr_t pa;
++		void *p;
++
++		if (size > 2 * SRC_SIZE_MAX)
++			return -E2BIG;
++		p = dma_alloc_noncoherent(c->vd->dev, size, &pa, DMA_TO_DEVICE, GFP_KERNEL);
++		if (!p)
++			return -ENOMEM;
++		if (c->bs) {
++			memcpy(p, c->bs, c->bs_len);
++			dma_free_noncoherent(c->vd->dev, c->bs_size, c->bs, c->bs_pa, DMA_TO_DEVICE);
++		}
++		c->bs = p;
++		c->bs_pa = pa;
++		c->bs_size = size;
++	}
++	memcpy(c->bs + c->bs_len, start, 3);
++	memcpy(c->bs + c->bs_len + 3, d, n);
++	c->bs_len += n + 3;
++	return 0;
++}
++
++static void decode_picture(struct vdec_ctx *c, struct vdec_frame *cur, u64 ts)
++{
++	static const u8 end[TAIL] = { 0, 0, 0, 1, 9 };	/* a delimiter stops the hardware */
++	struct vdec_dev *vd = c->vd;
++	u64 t;
++	int ret;
++
++	memcpy(c->bs + c->bs_len, end, TAIL);
++	h264_start_picture(c, cur, &c->job);
++	c->job.len = c->bs_len + TAIL;
++	t = ktime_get_ns();
++	ret = vdec_hw_power(vd, true);
++	if (!ret) {
++		ret = vdec_hw_decode(vd, c, &c->job);
++		vdec_hw_power(vd, false);
++	}
++	c->hw_ns += ktime_get_ns() - t;
++	c->pics++;
++	if (ret)
++		c->errors++;
++	h264_end_picture(c, &c->job, ts, ret);
++}
++
++/* Reads the buffer up to the end of one picture. true = buffer finished */
++static bool process(struct vdec_ctx *c, struct vb2_v4l2_buffer *src, bool *bad)
++{
++	const u8 *d = vb2_plane_vaddr(&src->vb2_buf, 0), *nal;
++	size_t len = vb2_get_plane_payload(&src->vb2_buf, 0), n;
++	bool have = false;
++	int ret, sps = -1;
++
++	c->bs_len = 0;
++	while (c->src_pos < len) {
++		size_t at = c->src_pos;
++		struct h264_slice *sl = have ? &c->next : &c->sl;
++		const struct h264_sps *s;
++
++		nal = next_nal(d, len, &c->src_pos, &n);
++		if (!nal || !n)
++			continue;
++		switch (nal[0] & 31) {
++		case 7:
++		case 8:
++			if (have) {
++				c->src_pos = at;
++				goto decode;
++			}
++			ret = h264_unescape(nal + 1, n - 1, c->rbsp, HEADER_MAX);
++			if ((nal[0] & 31) == 7)
++				sps = ret = h264_parse_sps(c, c->rbsp, ret);
++			else
++				ret = h264_parse_pps(c, c->rbsp, ret);
++			if (ret < 0)
++				dev_dbg(c->vd->dev, "header %u not valid (%d)\n", nal[0] & 31, ret);
++			break;
++		case 1:
++		case 5:
++			ret = h264_unescape(nal + 1, min_t(size_t, n - 1, HEADER_MAX), c->rbsp, HEADER_MAX);
++			ret = h264_parse_slice(c, nal[0], c->rbsp, ret, sl);
++			if (ret == -EAGAIN)
++				break;
++			if (ret) {
++				*bad = true;
++				break;
++			}
++			s = &c->sps[c->pps[sl->pps_id].sps_id];
++			if (have) {
++				if (h264_same_picture(s, &c->sl, sl)) {
++					if (add_slice(c, nal, n))
++						*bad = true;
++					break;
++				}
++				c->src_pos = at;
++				goto decode;
++			}
++			if (!c->have_active || !same_frames(&c->active, s)) {
++				if (c->have_active) {
++					h264_dpb_flush(c);
++					c->changing = true;
++				}
++				if (activate(c, s)) {
++					c->changing = false;
++					*bad = true;
++					return true;
++				}
++				c->src_pos = at;	/* again, when the buffers are ready */
++				return false;
++			}
++			c->active = *s;
++			if (c->need_idr) {
++				/* streams with only recovery points start from an I picture */
++				if (!sl->idr && sl->type % 5 != 2)
++					break;
++				if (!sl->idr) {
++					c->prev_ref_frame_num = sl->frame_num;
++					c->prev_frame_num = sl->frame_num;
++				}
++				c->need_idr = false;
++			}
++			if (add_slice(c, nal, n)) {
++				*bad = true;
++				break;
++			}
++			have = true;
++			break;
++		}
++	}
++	if (!have) {
++		if (!c->have_active && sps >= 0 && activate(c, &c->sps[sps]))
++			*bad = true;
++		return true;
++	}
++decode:
++	decode_picture(c, vdec_free_frame(c), src->vb2_buf.timestamp);
++	return c->src_pos >= len;
++}
++
++static bool can_decode(struct vdec_ctx *c)
++{
++	return !c->wait_capture && !c->changing && (!c->have_active || vdec_free_frame(c));
++}
++
++static int job_ready(void *priv)
++{
++	struct vdec_ctx *c = priv;
++	bool src = v4l2_m2m_num_src_bufs_ready(c->fh.m2m_ctx);
++	bool dst = v4l2_m2m_num_dst_bufs_ready(c->fh.m2m_ctx);
++
++	if (dst && (c->fifo_len || c->changing))
++		return 1;
++	if (c->stopped)
++		return 0;
++	if (src)
++		return can_decode(c);
++	return c->draining && dst && !c->wait_capture;
++}
++
++static void run(struct work_struct *work)
++{
++	struct vdec_ctx *c = container_of(work, struct vdec_ctx, work);
++	struct v4l2_m2m_ctx *m2m = c->fh.m2m_ctx;
++	struct vb2_v4l2_buffer *src;
++	bool bad = false;
++
++	mutex_lock(&c->lock);
++	flush_fifo(c);
++	if (c->changing && !c->fifo_len) {
++		if (send_last(c))
++			c->changing = false;
++		goto out;
++	}
++	src = v4l2_m2m_next_src_buf(m2m);
++	if (src && !c->stopped && can_decode(c)) {
++		if (process(c, src, &bad)) {
++			v4l2_m2m_src_buf_remove(m2m);
++			c->src_pos = 0;
++			v4l2_m2m_buf_done(src, bad ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
++		}
++		flush_fifo(c);
++	} else if (!src && c->draining && !c->stopped) {
++		h264_dpb_flush(c);
++		flush_fifo(c);
++		if (!c->fifo_len && send_last(c)) {
++			c->stopped = true;
++			c->draining = false;
++			v4l2_event_queue_fh(&c->fh, &last_event);
++		}
++	}
++out:
++	mutex_unlock(&c->lock);
++	v4l2_m2m_job_finish(c->vd->m2m, m2m);
++}
++
++static void device_run(void *priv)
++{
++	struct vdec_ctx *c = priv;
++
++	queue_work(c->vd->wq, &c->work);
++}
++
++static const struct v4l2_m2m_ops m2m_ops = {
++	.device_run = device_run,
++	.job_ready = job_ready,
++};
++
++/* ------------------------------------------------------------------ queues */
++
++static int q_setup(struct vb2_queue *q, unsigned int *nbufs, unsigned int *nplanes, unsigned int sizes[],
++		   struct device *devs[])
++{
++	struct vdec_ctx *c = vb2_get_drv_priv(q);
++	unsigned int size;
++
++	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
++		size = c->src_size;
++	} else {
++		if (!c->w)
++			return -EINVAL;
++		size = picture_size(c, c->cap_fmt);
++	}
++	if (*nplanes)
++		return *nplanes != 1 || sizes[0] < size ? -EINVAL : 0;
++	*nplanes = 1;
++	sizes[0] = size;
++	return 0;
++}
++
++static int q_prepare(struct vb2_buffer *vb)
++{
++	struct vb2_v4l2_buffer *b = to_vb2_v4l2_buffer(vb);
++
++	b->field = V4L2_FIELD_NONE;
++	return 0;
++}
++
++static void q_queue(struct vb2_buffer *vb)
++{
++	struct vdec_ctx *c = vb2_get_drv_priv(vb->vb2_queue);
++
++	v4l2_m2m_buf_queue(c->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
++}
++
++static int q_start(struct vb2_queue *q, unsigned int count)
++{
++	struct vdec_ctx *c = vb2_get_drv_priv(q);
++	struct vb2_v4l2_buffer *b;
++	int ret = 0;
++
++	mutex_lock(&c->lock);
++	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
++		c->src_pos = 0;
++		c->need_idr = true;
++		c->draining = c->stopped = false;
++	} else {
++		c->sequence = 0;
++		if (c->have_active)
++			ret = alloc_frames(c);
++		if (!ret)
++			c->wait_capture = false;
++		c->stopped = false;
++	}
++	mutex_unlock(&c->lock);
++	while (ret && (b = V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_src_buf_remove(c->fh.m2m_ctx) :
++		       v4l2_m2m_dst_buf_remove(c->fh.m2m_ctx)))
++		v4l2_m2m_buf_done(b, VB2_BUF_STATE_QUEUED);
++	return ret;
++}
++
++static void q_stop(struct vb2_queue *q)
++{
++	struct vdec_ctx *c = vb2_get_drv_priv(q);
++	bool out = V4L2_TYPE_IS_OUTPUT(q->type);
++	struct vb2_v4l2_buffer *b;
++	int i;
++
++	while ((b = out ? v4l2_m2m_src_buf_remove(c->fh.m2m_ctx) : v4l2_m2m_dst_buf_remove(c->fh.m2m_ctx)))
++		v4l2_m2m_buf_done(b, VB2_BUF_STATE_ERROR);
++	mutex_lock(&c->lock);
++	if (out) {
++		/* seek: what is not shown yet is no longer needed */
++		h264_dpb_clear(c);
++		for (i = 0; i < c->fifo_len; i++)
++			c->fifo[i].frame->in_fifo = false;
++		c->fifo_len = 0;
++		c->src_pos = 0;
++		c->need_idr = true;
++		c->draining = false;
++	} else {
++		c->changing = false;
++	}
++	mutex_unlock(&c->lock);
++}
++
++static const struct vb2_ops qops = {
++	.queue_setup = q_setup,
++	.buf_prepare = q_prepare,
++	.buf_queue = q_queue,
++	.start_streaming = q_start,
++	.stop_streaming = q_stop,
++};
++
++static int queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *dst)
++{
++	struct vdec_ctx *c = priv;
++	int ret;
++
++	src->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++	src->io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
++	src->drv_priv = c;
++	src->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	src->ops = &qops;
++	src->mem_ops = &vb2_vmalloc_memops;
++	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	src->lock = &c->vd->lock;
++	src->dev = c->vd->dev;
++	ret = vb2_queue_init(src);
++	if (ret)
++		return ret;
++
++	dst->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++	dst->io_modes = VB2_MMAP | VB2_DMABUF;
++	dst->drv_priv = c;
++	dst->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
++	dst->ops = &qops;
++	dst->mem_ops = &vb2_vmalloc_memops;
++	dst->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	dst->lock = &c->vd->lock;
++	dst->dev = c->vd->dev;
++	return vb2_queue_init(dst);
++}
++
++/* ------------------------------------------------------------------ ioctls */
++
++static const u32 cap_formats[] = { V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_MM21 };
++
++static int vidioc_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
++{
++	strscpy(cap->driver, "mt6739-vdec", sizeof(cap->driver));
++	strscpy(cap->card, "MT6739 H.264 decoder", sizeof(cap->card));
++	return 0;
++}
++
++static int vidioc_enum_out(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	if (f->index)
++		return -EINVAL;
++	f->pixelformat = V4L2_PIX_FMT_H264;
++	f->flags = V4L2_FMT_FLAG_DYN_RESOLUTION;
++	return 0;
++}
++
++static int vidioc_enum_cap(struct file *file, void *priv, struct v4l2_fmtdesc *f)
++{
++	if (f->index >= ARRAY_SIZE(cap_formats))
++		return -EINVAL;
++	f->pixelformat = cap_formats[f->index];
++	return 0;
++}
++
++static int vidioc_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *f)
++{
++	if (f->index || f->pixel_format != V4L2_PIX_FMT_H264)
++		return -EINVAL;
++	f->type = V4L2_FRMSIZE_TYPE_CONTINUOUS;
++	f->stepwise = (struct v4l2_frmsize_stepwise) { 64, VDEC_MAX_W, 1, 64, VDEC_MAX_H, 1 };
++	return 0;
++}
++
++static void colors(struct vdec_ctx *c, struct v4l2_pix_format_mplane *p)
++{
++	const struct h264_sps *s = &c->active;
++
++	p->colorspace = c->colorspace;
++	p->xfer_func = c->xfer;
++	p->ycbcr_enc = c->ycbcr;
++	p->quantization = c->quant;
++	if (!c->have_active)
++		return;
++	if (s->matrix == 1 || (s->matrix == 2 && c->h >= 720)) {
++		p->colorspace = V4L2_COLORSPACE_REC709;
++		p->ycbcr_enc = V4L2_YCBCR_ENC_709;
++	} else {
++		p->colorspace = V4L2_COLORSPACE_SMPTE170M;
++		p->ycbcr_enc = V4L2_YCBCR_ENC_601;
++	}
++	p->quantization = s->full_range ? V4L2_QUANTIZATION_FULL_RANGE : V4L2_QUANTIZATION_LIM_RANGE;
++}
++
++static void fill_cap(struct vdec_ctx *c, struct v4l2_pix_format_mplane *p, u32 fmt)
++{
++	u32 w = c->w ?: ALIGN(c->out_w ?: 1280, 16), h = c->h ?: ALIGN(c->out_h ?: 720, 16);
++
++	p->pixelformat = fmt;
++	p->width = w;
++	p->height = h;
++	p->field = V4L2_FIELD_NONE;
++	p->flags = 0;
++	p->num_planes = 1;
++	memset(p->plane_fmt, 0, sizeof(p->plane_fmt));
++	p->plane_fmt[0].bytesperline = w;
++	p->plane_fmt[0].sizeimage = w * (fmt == V4L2_PIX_FMT_MM21 ? ALIGN(h, 32) : h) * 3 / 2;
++	colors(c, p);
++}
++
++static int vidioc_g_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct vdec_ctx *c = to_ctx(file);
++
++	/* the header may still be in the queue */
++	if (!c->have_active && v4l2_m2m_num_src_bufs_ready(c->fh.m2m_ctx))
++		wait_event_interruptible_timeout(c->header_wq, READ_ONCE(c->have_active), HZ / 5);
++	if (!c->have_active && !c->out_w)
++		return -EINVAL;
++	fill_cap(c, &f->fmt.pix_mp, c->cap_fmt);
++	return 0;
++}
++
++static int vidioc_try_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	fill_cap(to_ctx(file), &f->fmt.pix_mp,
++		 f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_MM21 ? V4L2_PIX_FMT_MM21 : V4L2_PIX_FMT_NV12);
++	return 0;
++}
++
++static int vidioc_s_cap(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct vdec_ctx *c = to_ctx(file);
++
++	if (vb2_is_busy(v4l2_m2m_get_vq(c->fh.m2m_ctx, f->type)))
++		return -EBUSY;
++	vidioc_try_cap(file, priv, f);
++	c->cap_fmt = f->fmt.pix_mp.pixelformat;
++	return 0;
++}
++
++static int vidioc_g_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct vdec_ctx *c = to_ctx(file);
++	struct v4l2_pix_format_mplane *p = &f->fmt.pix_mp;
++
++	memset(p, 0, sizeof(*p));
++	p->pixelformat = V4L2_PIX_FMT_H264;
++	p->width = c->out_w;
++	p->height = c->out_h;
++	p->field = V4L2_FIELD_NONE;
++	p->num_planes = 1;
++	p->plane_fmt[0].sizeimage = c->src_size;
++	p->colorspace = c->colorspace;
++	p->xfer_func = c->xfer;
++	p->ycbcr_enc = c->ycbcr;
++	p->quantization = c->quant;
++	return 0;
++}
++
++static int vidioc_try_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct v4l2_pix_format_mplane *p = &f->fmt.pix_mp;
++	u32 size = p->plane_fmt[0].sizeimage;
++
++	p->pixelformat = V4L2_PIX_FMT_H264;
++	if (p->width || p->height) {
++		p->width = clamp(p->width, 64U, (u32)VDEC_MAX_W);
++		p->height = clamp(p->height, 64U, (u32)VDEC_MAX_H);
++	}
++	p->field = V4L2_FIELD_NONE;
++	p->flags = 0;
++	p->num_planes = 1;
++	memset(p->plane_fmt, 0, sizeof(p->plane_fmt));
++	if (!size)
++		size = p->width ? PAGE_ALIGN(p->width * p->height * 3 / 4) : SZ_1M;
++	p->plane_fmt[0].sizeimage = clamp(size, (u32)SRC_SIZE_MIN, (u32)SRC_SIZE_MAX);
++	return 0;
++}
++
++static int vidioc_s_out(struct file *file, void *priv, struct v4l2_format *f)
++{
++	struct vdec_ctx *c = to_ctx(file);
++	struct v4l2_pix_format_mplane *p = &f->fmt.pix_mp;
++
++	if (vb2_is_busy(v4l2_m2m_get_vq(c->fh.m2m_ctx, f->type)))
++		return -EBUSY;
++	vidioc_try_out(file, priv, f);
++	c->out_w = p->width;
++	c->out_h = p->height;
++	c->src_size = p->plane_fmt[0].sizeimage;
++	c->colorspace = p->colorspace;
++	c->xfer = p->xfer_func;
++	c->ycbcr = p->ycbcr_enc;
++	c->quant = p->quantization;
++	return 0;
++}
++
++static int vidioc_g_selection(struct file *file, void *priv, struct v4l2_selection *s)
++{
++	struct vdec_ctx *c = to_ctx(file);
++
++	if (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
++		return -EINVAL;
++	if (!c->have_active)
++		return c->out_w ? (s->r = (struct v4l2_rect) { 0, 0, c->out_w, c->out_h }, 0) : -EINVAL;
++	switch (s->target) {
++	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
++	case V4L2_SEL_TGT_COMPOSE_PADDED:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		s->r = (struct v4l2_rect) { 0, 0, c->w, c->h };
++		return 0;
++	case V4L2_SEL_TGT_COMPOSE:
++	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++		s->r = (struct v4l2_rect) {
++			c->active.crop_l, c->active.crop_t,
++			c->w - c->active.crop_l - c->active.crop_r, c->h - c->active.crop_t - c->active.crop_b,
++		};
++		return 0;
++	}
++	return -EINVAL;
++}
++
++static int vidioc_decoder_cmd(struct file *file, void *priv, struct v4l2_decoder_cmd *dc)
++{
++	struct vdec_ctx *c = to_ctx(file);
++	int ret = v4l2_m2m_ioctl_try_decoder_cmd(file, priv, dc);
++
++	if (ret)
++		return ret;
++	mutex_lock(&c->lock);
++	if (dc->cmd == V4L2_DEC_CMD_STOP) {
++		if (!c->stopped && vb2_is_streaming(v4l2_m2m_get_src_vq(c->fh.m2m_ctx)))
++			c->draining = true;
++	} else {
++		c->draining = c->stopped = false;
++		vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(c->fh.m2m_ctx));
++	}
++	mutex_unlock(&c->lock);
++	v4l2_m2m_try_schedule(c->fh.m2m_ctx);
++	return 0;
++}
++
++static int subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subscription *sub)
++{
++	switch (sub->type) {
++	case V4L2_EVENT_EOS:
++		return v4l2_event_subscribe(fh, sub, 2, NULL);
++	case V4L2_EVENT_SOURCE_CHANGE:
++		return v4l2_src_change_event_subscribe(fh, sub);
++	}
++	return v4l2_ctrl_subscribe_event(fh, sub);
++}
++
++static const struct v4l2_ioctl_ops ioctl_ops = {
++	.vidioc_querycap = vidioc_querycap,
++	.vidioc_enum_fmt_vid_out = vidioc_enum_out,
++	.vidioc_enum_fmt_vid_cap = vidioc_enum_cap,
++	.vidioc_enum_framesizes = vidioc_enum_framesizes,
++	.vidioc_g_fmt_vid_out_mplane = vidioc_g_out,
++	.vidioc_try_fmt_vid_out_mplane = vidioc_try_out,
++	.vidioc_s_fmt_vid_out_mplane = vidioc_s_out,
++	.vidioc_g_fmt_vid_cap_mplane = vidioc_g_cap,
++	.vidioc_try_fmt_vid_cap_mplane = vidioc_try_cap,
++	.vidioc_s_fmt_vid_cap_mplane = vidioc_s_cap,
++	.vidioc_g_selection = vidioc_g_selection,
++	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
++	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
++	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
++	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
++	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
++	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
++	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
++	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
++	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
++	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
++	.vidioc_decoder_cmd = vidioc_decoder_cmd,
++	.vidioc_subscribe_event = subscribe_event,
++	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
++};
++
++/* ------------------------------------------------------------------ files */
++
++static int vdec_open(struct file *file)
++{
++	struct vdec_dev *vd = video_drvdata(file);
++	struct vdec_ctx *c = kzalloc(sizeof(*c), GFP_KERNEL);
++	int ret = -ENOMEM;
++
++	if (!c)
++		return ret;
++	c->sps = kvcalloc(32, sizeof(*c->sps), GFP_KERNEL);
++	c->pps = kvcalloc(256, sizeof(*c->pps), GFP_KERNEL);
++	c->rbsp = kmalloc(HEADER_MAX, GFP_KERNEL);
++	if (!c->sps || !c->pps || !c->rbsp)
++		goto err;
++	c->vd = vd;
++	mutex_init(&c->lock);
++	init_waitqueue_head(&c->header_wq);
++	INIT_WORK(&c->work, run);
++	c->cap_fmt = V4L2_PIX_FMT_NV12;
++	c->src_size = SZ_1M;
++	c->max_lt_idx = -1;
++	c->need_idr = true;
++	c->colorspace = V4L2_COLORSPACE_REC709;
++
++	v4l2_ctrl_handler_init(&c->ctrls, 5);
++	c->min_buffers = v4l2_ctrl_new_std(&c->ctrls, NULL, V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, 1, 32, 1, 1);
++	if (c->min_buffers)
++		c->min_buffers->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_READ_ONLY;
++	c->delay = v4l2_ctrl_new_std(&c->ctrls, NULL, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY, 0, 16, 1, 0);
++	c->delay_en = v4l2_ctrl_new_std(&c->ctrls, NULL, V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, 0, 1, 1, 0);
++	v4l2_ctrl_new_std_menu(&c->ctrls, NULL, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
++			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
++			       ~(BIT(V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE) |
++				 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE) |
++				 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_MAIN) |
++				 BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH)),
++			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
++	v4l2_ctrl_new_std_menu(&c->ctrls, NULL, V4L2_CID_MPEG_VIDEO_H264_LEVEL,
++			       V4L2_MPEG_VIDEO_H264_LEVEL_4_1, 0, V4L2_MPEG_VIDEO_H264_LEVEL_4_1);
++	ret = c->ctrls.error;
++	if (ret)
++		goto err_ctrl;
++
++	v4l2_fh_init(&c->fh, &vd->vdev);
++	c->fh.ctrl_handler = &c->ctrls;
++	c->fh.m2m_ctx = v4l2_m2m_ctx_init(vd->m2m, c, queue_init);
++	if (IS_ERR(c->fh.m2m_ctx)) {
++		ret = PTR_ERR(c->fh.m2m_ctx);
++		v4l2_fh_exit(&c->fh);
++		goto err_ctrl;
++	}
++	/* the header is read before the capture buffers exist, and the pictures come out later */
++	v4l2_m2m_set_src_buffered(c->fh.m2m_ctx, true);
++	v4l2_m2m_set_dst_buffered(c->fh.m2m_ctx, true);
++	c->fh.m2m_ctx->ignore_cap_streaming = true;
++	v4l2_fh_add(&c->fh, file);
++	return 0;
++err_ctrl:
++	v4l2_ctrl_handler_free(&c->ctrls);
++err:
++	kfree(c->rbsp);
++	kvfree(c->pps);
++	kvfree(c->sps);
++	kfree(c);
++	return ret;
++}
++
++static int vdec_release(struct file *file)
++{
++	struct vdec_ctx *c = to_ctx(file);
++	struct vdec_dev *vd = c->vd;
++
++	mutex_lock(&vd->lock);
++	v4l2_m2m_ctx_release(c->fh.m2m_ctx);
++	mutex_unlock(&vd->lock);
++	if (c->pics)
++		dev_dbg(vd->dev, "%ux%u: %u pictures, %u with errors, %llu us each, copy %llu us\n", c->w, c->h,
++			c->pics, c->errors, div_u64(c->hw_ns, c->pics * 1000),
++			c->shown ? div_u64(c->copy_ns, c->shown * 1000) : 0);
++	free_frames(c);
++	if (c->bs)
++		dma_free_noncoherent(vd->dev, c->bs_size, c->bs, c->bs_pa, DMA_TO_DEVICE);
++	v4l2_ctrl_handler_free(&c->ctrls);
++	v4l2_fh_del(&c->fh, file);
++	v4l2_fh_exit(&c->fh);
++	kfree(c->rbsp);
++	kvfree(c->pps);
++	kvfree(c->sps);
++	kfree(c);
++	return 0;
++}
++
++static const struct v4l2_file_operations fops = {
++	.owner = THIS_MODULE,
++	.open = vdec_open,
++	.release = vdec_release,
++	.poll = v4l2_m2m_fop_poll,
++	.unlocked_ioctl = video_ioctl2,
++	.mmap = v4l2_m2m_fop_mmap,
++};
++
++/* ------------------------------------------------------------------ device */
++
++static int vdec_probe(struct platform_device *pdev)
++{
++	static const char * const names[] = { "vdec", "gcon", "larb", "mmsys" };
++	struct device *dev = &pdev->dev;
++	struct vdec_dev *vd = devm_kzalloc(dev, sizeof(*vd), GFP_KERNEL);
++	void __iomem **regs[] = { &vd->regs, &vd->gcon, &vd->larb, &vd->mmsys };
++	int i, irq, ret;
++
++	if (!vd)
++		return -ENOMEM;
++	vd->dev = dev;
++	mutex_init(&vd->lock);
++	init_completion(&vd->done);
++	platform_set_drvdata(pdev, vd);
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		struct resource *r = platform_get_resource_byname(pdev, IORESOURCE_MEM, names[i]);
++
++		if (!r)
++			return dev_err_probe(dev, -EINVAL, "registers %s\n", names[i]);
++		*regs[i] = devm_ioremap(dev, r->start, resource_size(r));
++		if (!*regs[i])
++			return -ENOMEM;
++	}
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++	vd->vld_work = dmam_alloc_coherent(dev, 0x8000, &vd->vld_work_pa, GFP_KERNEL);
++	vd->work1 = dmam_alloc_coherent(dev, 0x1e000, &vd->work1_pa, GFP_KERNEL);
++	vd->work2 = dmam_alloc_coherent(dev, 0xf000, &vd->work2_pa, GFP_KERNEL);
++	if (!vd->vld_work || !vd->work1 || !vd->work2)
++		return -ENOMEM;
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++	ret = devm_request_irq(dev, irq, vdec_hw_irq, 0, "mt6739-vdec", vd);
++	if (ret)
++		return ret;
++	vd->wq = devm_alloc_ordered_workqueue(dev, "mt6739-vdec", WQ_HIGHPRI);
++	if (!vd->wq)
++		return -ENOMEM;
++	ret = v4l2_device_register(dev, &vd->v4l2);
++	if (ret)
++		return ret;
++	vd->m2m = v4l2_m2m_init(&m2m_ops);
++	if (IS_ERR(vd->m2m)) {
++		ret = PTR_ERR(vd->m2m);
++		goto err_v4l2;
++	}
++	strscpy(vd->vdev.name, "mt6739-vdec", sizeof(vd->vdev.name));
++	vd->vdev.fops = &fops;
++	vd->vdev.ioctl_ops = &ioctl_ops;
++	vd->vdev.release = video_device_release_empty;
++	vd->vdev.lock = &vd->lock;
++	vd->vdev.v4l2_dev = &vd->v4l2;
++	vd->vdev.vfl_dir = VFL_DIR_M2M;
++	vd->vdev.device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
++	video_set_drvdata(&vd->vdev, vd);
++	ret = video_register_device(&vd->vdev, VFL_TYPE_VIDEO, -1);
++	if (ret)
++		goto err_m2m;
++	dev_info(dev, "H.264 decoder: %s\n", video_device_node_name(&vd->vdev));
++	return 0;
++err_m2m:
++	v4l2_m2m_release(vd->m2m);
++err_v4l2:
++	v4l2_device_unregister(&vd->v4l2);
++	return ret;
++}
++
++static void vdec_remove(struct platform_device *pdev)
++{
++	struct vdec_dev *vd = platform_get_drvdata(pdev);
++
++	video_unregister_device(&vd->vdev);
++	v4l2_m2m_release(vd->m2m);
++	v4l2_device_unregister(&vd->v4l2);
++}
++
++static const struct of_device_id vdec_of_match[] = {
++	{ .compatible = "mediatek,mt6739-vdec" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, vdec_of_match);
++
++static struct platform_driver vdec_driver = {
++	.probe = vdec_probe,
++	.remove = vdec_remove,
++	.driver = {
++		.name = "mt6739-vdec",
++		.of_match_table = vdec_of_match,
++	},
++};
++module_platform_driver(vdec_driver);
++
++MODULE_DESCRIPTION("H.264 decoder of the MediaTek MT6739");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/mediatek/mt6739-vdec/vdec-h264.c b/drivers/media/platform/mediatek/mt6739-vdec/vdec-h264.c
+new file mode 100644
+index 0000000..2e3d014
+--- /dev/null
++++ b/drivers/media/platform/mediatek/mt6739-vdec/vdec-h264.c
+@@ -0,0 +1,1097 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * H.264 decoder of the MT6739: headers, order of the pictures and references.
++ * The hardware decodes the macroblocks; the rest of the standard (7.3, 8.2) is here.
++ */
++#include <linux/sort.h>
++#include "vdec.h"
++
++struct bits {
++	const u8 *d;
++	u32 n, pos;				/* in bits */
++	bool over;
++};
++
++static u32 get1(struct bits *b)
++{
++	u32 v;
++
++	if (b->pos >= b->n) {
++		b->over = true;
++		return 0;
++	}
++	v = b->d[b->pos >> 3] >> (7 - (b->pos & 7)) & 1;
++	b->pos++;
++	return v;
++}
++
++static u32 get(struct bits *b, int n)
++{
++	u32 v = 0;
++
++	while (n--)
++		v = v << 1 | get1(b);
++	return v;
++}
++
++static u32 ue(struct bits *b)
++{
++	int z = 0;
++
++	while (!get1(b)) {
++		if (b->over || ++z > 31) {
++			b->over = true;
++			return 0;
++		}
++	}
++	return (1U << z) - 1 + get(b, z);
++}
++
++static s32 se(struct bits *b)
++{
++	u32 v = ue(b);
++
++	return v & 1 ? (s32)(v / 2 + 1) : -(s32)(v / 2);
++}
++
++/* Removes the emulation bytes (00 00 03). */
++int h264_unescape(const u8 *src, size_t len, u8 *dst, size_t max)
++{
++	size_t i, o = 0;
++	int zeros = 0;
++
++	for (i = 0; i < len && o < max; i++) {
++		if (zeros >= 2 && src[i] == 3) {
++			zeros = 0;
++			continue;
++		}
++		zeros = src[i] ? 0 : zeros + 1;
++		dst[o++] = src[i];
++	}
++	return o;
++}
++
++/* Tables 7-3 and 7-4, in zig-zag order like in the stream */
++static const u8 def4[2][16] = {
++	{ 6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42 },
++	{ 10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34 },
++};
++
++static const u8 def8[2][64] = {
++	{ 6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23,
++	  23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27,
++	  27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31,
++	  31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42 },
++	{ 9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21,
++	  21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24,
++	  24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27,
++	  27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35 },
++};
++
++static void scaling_list(struct bits *b, u8 *l, int n, const u8 *def)
++{
++	int last = 8, next = 8, i;
++
++	for (i = 0; i < n; i++) {
++		if (next) {
++			next = (last + se(b)) & 0xff;
++			if (!i && !next) {
++				memcpy(l, def, n);
++				return;
++			}
++		}
++		l[i] = next ? next : last;
++		last = l[i];
++	}
++}
++
++/* Lists 0-5 are 4x4, 6-7 are 8x8. "fall" gives the lists used when 0, 3, 6 and 7 are missing. */
++static void scaling_lists(struct bits *b, int n8, u8 sl4[6][16], u8 sl8[2][64],
++			  const u8 (*fall4)[16], const u8 (*fall8)[64])
++{
++	int i;
++
++	for (i = 0; i < 6; i++) {
++		if (get1(b))
++			scaling_list(b, sl4[i], 16, def4[i / 3]);
++		else if (i % 3)
++			memcpy(sl4[i], sl4[i - 1], 16);
++		else
++			memcpy(sl4[i], fall4 ? fall4[i] : def4[i / 3], 16);
++	}
++	for (i = 0; i < 2; i++) {
++		if (i < n8 && get1(b))
++			scaling_list(b, sl8[i], 64, def8[i]);
++		else
++			memcpy(sl8[i], fall8 ? fall8[i] : def8[i], 64);
++	}
++}
++
++static const struct { u8 level; u32 mbs; } dpb_limits[] = {
++	{ 10, 396 }, { 11, 900 }, { 12, 2376 }, { 13, 2376 }, { 20, 2376 }, { 21, 4752 },
++	{ 22, 8100 }, { 30, 8100 }, { 31, 18000 }, { 32, 20480 }, { 40, 32768 }, { 41, 32768 },
++	{ 42, 34816 }, { 50, 110400 }, { 51, 184320 }, { 52, 184320 },
++};
++
++static void hrd(struct bits *b)
++{
++	u32 n = ue(b), i;
++
++	get(b, 8);
++	for (i = 0; i <= n && i < 32; i++) {
++		ue(b);
++		ue(b);
++		get1(b);
++	}
++	get(b, 20);
++}
++
++static void vui(struct bits *b, struct h264_sps *s, int *reorder, int *buffering)
++{
++	bool nal, vcl;
++
++	if (get1(b) && get(b, 8) == 255)	/* aspect ratio */
++		get(b, 32);
++	if (get1(b))
++		get1(b);
++	if (get1(b)) {
++		get(b, 3);
++		s->full_range = get1(b);
++		if (get1(b)) {
++			s->primaries = get(b, 8);
++			s->transfer = get(b, 8);
++			s->matrix = get(b, 8);
++		}
++	}
++	if (get1(b)) {
++		ue(b);
++		ue(b);
++	}
++	if (get1(b)) {
++		get(b, 32);
++		get(b, 32);
++		get1(b);
++	}
++	nal = get1(b);
++	if (nal)
++		hrd(b);
++	vcl = get1(b);
++	if (vcl)
++		hrd(b);
++	if (nal || vcl)
++		get1(b);
++	get1(b);
++	if (get1(b)) {
++		int r, d;
++
++		get1(b);
++		ue(b);
++		ue(b);
++		ue(b);
++		ue(b);
++		r = ue(b);
++		d = ue(b);
++		if (!b->over) {
++			*reorder = r;
++			*buffering = d;
++		}
++	}
++}
++
++int h264_parse_sps(struct vdec_ctx *c, const u8 *d, size_t n)
++{
++	struct bits b = { .d = d, .n = n * 8 };
++	int reorder = -1, buffering = -1, size, i;
++	struct h264_sps *s;
++	u32 id, limit = 184320, v;
++
++	s = kzalloc(sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++	s->profile = get(&b, 8);
++	s->constraints = get(&b, 8);
++	s->level = get(&b, 8);
++	id = ue(&b);
++	s->chroma_format_idc = 1;
++	s->primaries = s->transfer = s->matrix = 2;
++	if (id > 31)
++		goto bad;
++	if (s->profile == 100 || s->profile == 110 || s->profile == 122 || s->profile == 244 ||
++	    s->profile == 44 || s->profile == 83 || s->profile == 86 || s->profile == 118 ||
++	    s->profile == 128) {
++		s->chroma_format_idc = ue(&b);
++		if (s->chroma_format_idc == 3)
++			get1(&b);
++		s->bit_depth_luma = ue(&b) + 8;
++		s->bit_depth_chroma = ue(&b) + 8;
++		get1(&b);
++		s->scaling_present = get1(&b);
++		if (s->scaling_present)
++			scaling_lists(&b, 2, s->sl4, s->sl8, NULL, NULL);
++	} else {
++		s->bit_depth_luma = s->bit_depth_chroma = 8;
++	}
++	s->log2_max_frame_num = ue(&b) + 4;
++	s->poc_type = ue(&b);
++	if (s->poc_type == 0) {
++		s->log2_max_poc_lsb = ue(&b) + 4;
++	} else if (s->poc_type == 1) {
++		s->delta_pic_order_always_zero = get1(&b);
++		s->offset_for_non_ref_pic = se(&b);
++		s->offset_for_top_to_bottom_field = se(&b);
++		v = ue(&b);
++		if (v > 255)
++			goto bad;
++		s->num_ref_frames_in_poc_cycle = v;
++		for (i = 0; i < v; i++)
++			s->offset_for_ref_frame[i] = se(&b);
++	}
++	v = ue(&b);
++	if (v > 16)
++		goto bad;
++	s->max_num_ref_frames = v;
++	s->gaps_allowed = get1(&b);
++	s->mb_w = min(ue(&b), 1000U) + 1;
++	s->map_h = min(ue(&b), 1000U) + 1;
++	s->frame_mbs_only = get1(&b);
++	if (!s->frame_mbs_only)
++		s->mbaff = get1(&b);
++	s->direct_8x8 = get1(&b);
++	if (get1(&b)) {
++		int uy = s->frame_mbs_only ? 2 : 4;
++
++		s->crop_l = ue(&b) * 2;
++		s->crop_r = ue(&b) * 2;
++		s->crop_t = ue(&b) * uy;
++		s->crop_b = ue(&b) * uy;
++	}
++	if (b.over || s->log2_max_frame_num > 16 || s->log2_max_poc_lsb > 16 || s->poc_type > 2)
++		goto bad;
++	size = s->mb_w * s->map_h * (s->frame_mbs_only ? 1 : 2);
++	if (s->crop_l + s->crop_r >= s->mb_w * 16 ||
++	    s->crop_t + s->crop_b >= s->map_h * 16 * (s->frame_mbs_only ? 1 : 2))
++		goto bad;
++	if (get1(&b))
++		vui(&b, s, &reorder, &buffering);
++
++	for (i = 0; i < ARRAY_SIZE(dpb_limits); i++)
++		if (dpb_limits[i].level >= s->level) {
++			limit = dpb_limits[i].mbs;
++			break;
++		}
++	s->dpb_size = clamp_t(int, limit / size, 1, 16);
++	if (buffering >= 0 && buffering <= 16)
++		s->dpb_size = max(buffering, 1);
++	s->dpb_size = max(s->dpb_size, s->max_num_ref_frames);
++	s->num_reorder = s->dpb_size;
++	if (reorder >= 0)
++		s->num_reorder = min_t(int, reorder, s->dpb_size);
++	else if (s->poc_type == 2 ||
++		 ((s->profile == 44 || s->profile == 86 || s->profile == 100 || s->profile == 110 ||
++		   s->profile == 122 || s->profile == 244) && (s->constraints & 0x10)))
++		s->num_reorder = 0;		/* the order cannot change */
++	s->valid = true;
++	c->sps[id] = *s;
++	kfree(s);
++	return id;
++bad:
++	kfree(s);
++	return -EINVAL;
++}
++
++int h264_parse_pps(struct vdec_ctx *c, const u8 *d, size_t n)
++{
++	struct bits b = { .d = d, .n = n * 8 };
++	const struct h264_sps *s;
++	struct h264_pps p = {};
++	u32 id, sps, v[2];
++
++	while (n && !d[n - 1])
++		n--;
++	if (!n)
++		return -EINVAL;
++	b.n = n * 8 - 1 - __ffs(d[n - 1]);	/* without the final bits */
++
++	id = ue(&b);
++	sps = ue(&b);
++	if (id > 255 || sps > 31 || !c->sps[sps].valid)
++		return -EINVAL;
++	s = &c->sps[sps];
++	p.sps_id = sps;
++	p.cabac = get1(&b);
++	p.pic_order_present = get1(&b);
++	if (ue(&b))
++		return -EOPNOTSUPP;		/* slice groups (FMO) */
++	v[0] = ue(&b);
++	v[1] = ue(&b);
++	if (v[0] > 31 || v[1] > 31)
++		return -EINVAL;
++	p.num_ref_idx[0] = v[0];
++	p.num_ref_idx[1] = v[1];
++	p.weighted_pred = get1(&b);
++	p.weighted_bipred_idc = get(&b, 2);
++	p.init_qp = se(&b);
++	se(&b);
++	p.chroma_qp_offset = p.chroma_qp_offset2 = se(&b);
++	p.deblocking_control = get1(&b);
++	p.constrained_intra = get1(&b);
++	p.redundant_pic_cnt = get1(&b);
++	if (b.over)
++		return -EINVAL;
++	if (b.pos < b.n) {
++		p.transform_8x8 = get1(&b);
++		p.scaling_present = get1(&b);
++		if (p.scaling_present)
++			scaling_lists(&b, p.transform_8x8 ? 2 : 0, p.sl4, p.sl8,
++				      s->scaling_present ? s->sl4 : NULL,
++				      s->scaling_present ? s->sl8 : NULL);
++		p.chroma_qp_offset2 = se(&b);
++	}
++	p.valid = true;
++	c->pps[id] = p;
++	return id;
++}
++
++int h264_parse_slice(struct vdec_ctx *c, u8 nal, const u8 *d, size_t n, struct h264_slice *sl)
++{
++	struct bits b = { .d = d, .n = n * 8 };
++	const struct h264_sps *s;
++	const struct h264_pps *p;
++	u32 v, t;
++	int i, l;
++
++	memset(sl, 0, sizeof(*sl));
++	sl->nal_ref_idc = nal >> 5 & 3;
++	sl->idr = (nal & 31) == 5;
++	sl->first_mb = ue(&b);
++	sl->type = ue(&b);
++	v = ue(&b);
++	if (b.over || sl->type > 9 || v > 255 || !c->pps[v].valid)
++		return -EINVAL;
++	sl->pps_id = v;
++	p = &c->pps[v];
++	s = &c->sps[p->sps_id];
++	if (!s->valid)
++		return -EINVAL;
++	t = sl->type % 5;
++	if (t > 2)
++		return -EOPNOTSUPP;		/* SP and SI */
++	sl->frame_num = get(&b, s->log2_max_frame_num);
++	if (!s->frame_mbs_only) {
++		sl->field = get1(&b);
++		if (sl->field)
++			sl->bottom = get1(&b);
++	}
++	if (sl->idr)
++		sl->idr_pic_id = ue(&b);
++	if (s->poc_type == 0) {
++		sl->poc_lsb = get(&b, s->log2_max_poc_lsb);
++		if (p->pic_order_present && !sl->field)
++			sl->delta_poc_bottom = se(&b);
++	} else if (s->poc_type == 1 && !s->delta_pic_order_always_zero) {
++		sl->delta_poc[0] = se(&b);
++		if (p->pic_order_present && !sl->field)
++			sl->delta_poc[1] = se(&b);
++	}
++	if (p->redundant_pic_cnt && ue(&b))
++		return -EAGAIN;			/* redundant copy: not needed */
++	if (t == 1)
++		sl->direct_spatial = get1(&b);
++	sl->num_ref_idx[0] = p->num_ref_idx[0];
++	sl->num_ref_idx[1] = p->num_ref_idx[1];
++	if (t != 2 && get1(&b)) {
++		sl->num_ref_idx[0] = min(ue(&b), 31U);
++		if (t == 1)
++			sl->num_ref_idx[1] = min(ue(&b), 31U);
++	}
++
++	sl->pos_reorder = b.pos;
++	for (l = 0; l < (t == 2 ? 0 : t == 1 ? 2 : 1); l++) {
++		if (!get1(&b))
++			continue;
++		for (i = 0; i < 67 && !b.over; i++) {
++			if (ue(&b) == 3)
++				break;
++			ue(&b);
++		}
++	}
++	sl->pos_weight = b.pos;
++	if ((p->weighted_pred && t == 0) || (p->weighted_bipred_idc == 1 && t == 1)) {
++		sl->has_weights = true;
++		ue(&b);
++		if (s->chroma_format_idc)
++			ue(&b);
++		for (l = 0; l < (t == 1 ? 2 : 1); l++)
++			for (i = 0; i <= sl->num_ref_idx[l]; i++) {
++				if (get1(&b)) {
++					se(&b);
++					se(&b);
++				}
++				if (s->chroma_format_idc && get1(&b)) {
++					se(&b);
++					se(&b);
++					se(&b);
++					se(&b);
++				}
++			}
++	}
++	sl->pos_marking = b.pos;
++	if (sl->nal_ref_idc) {
++		if (sl->idr) {
++			get1(&b);
++			sl->long_term_reference = get1(&b);
++		} else if (get1(&b)) {
++			for (i = 0; i < ARRAY_SIZE(sl->mmco); i++) {
++				struct h264_mmco *m = &sl->mmco[i];
++
++				v = ue(&b);
++				if (!v || b.over)
++					break;
++				m->op = min(v, 7U);
++				if (v == 1 || v == 3)
++					m->a = ue(&b);
++				if (v == 2 || v == 4)
++					m->a = ue(&b);
++				if (v == 3 || v == 6)
++					m->b = ue(&b);
++			}
++			sl->num_mmco = i;
++			if (!i)
++				sl->num_mmco = 0xff;	/* explicit, but empty: no sliding window */
++		}
++	}
++	if (p->cabac && t != 2)
++		sl->cabac_init_idc = min(ue(&b), 2U);
++	sl->qp_delta = se(&b);
++	if (p->deblocking_control) {
++		sl->disable_deblocking = min(ue(&b), 2U);
++		if (sl->disable_deblocking != 1) {
++			sl->alpha = se(&b);
++			sl->beta = se(&b);
++		}
++	}
++	sl->pos_end = b.pos;
++	return b.over ? -EINVAL : 0;
++}
++
++/* First slice of a new picture? (7.4.1.2.4) */
++bool h264_same_picture(const struct h264_sps *sps, const struct h264_slice *a, const struct h264_slice *b)
++{
++	return a->pps_id == b->pps_id && a->frame_num == b->frame_num && a->field == b->field &&
++	       a->bottom == b->bottom && !a->nal_ref_idc == !b->nal_ref_idc && a->idr == b->idr &&
++	       (!a->idr || a->idr_pic_id == b->idr_pic_id) && a->poc_lsb == b->poc_lsb &&
++	       a->delta_poc_bottom == b->delta_poc_bottom && a->delta_poc[0] == b->delta_poc[0] &&
++	       a->delta_poc[1] == b->delta_poc[1];
++}
++
++/* ------------------------------------------------------ decoded picture buffer (C.4) */
++
++static bool any_ref(const struct vdec_dpb *e)
++{
++	return e->used && (e->ref[0] || e->ref[1]);
++}
++
++/* Both fields are references of this kind */
++static bool frame_ref(const struct vdec_dpb *e, int kind)
++{
++	return e->used && e->ref[0] == kind && e->ref[1] == kind;
++}
++
++static void entry_release(struct vdec_dpb *e)
++{
++	if (e->used && !any_ref(e) && !e->wanted) {
++		if (e->frame)
++			e->frame->in_dpb = false;
++		memset(e, 0, sizeof(*e));
++	}
++}
++
++static void unref(struct vdec_dpb *e)
++{
++	e->ref[0] = e->ref[1] = 0;
++	entry_release(e);
++}
++
++void h264_dpb_clear(struct vdec_ctx *c)
++{
++	int i;
++
++	c->pending = NULL;
++	for (i = 0; i <= VDEC_DPB; i++) {
++		c->dpb[i].wanted = false;
++		unref(&c->dpb[i]);
++	}
++	c->last_ref = NULL;
++	c->max_lt_idx = -1;
++	c->have_last_poc = false;
++}
++
++static bool show_first(struct vdec_ctx *c)
++{
++	struct vdec_dpb *best = NULL;
++	int i;
++
++	for (i = 0; i <= VDEC_DPB; i++) {
++		struct vdec_dpb *e = &c->dpb[i];
++
++		if (e->used && e->wanted && e != c->pending && (!best || e->poc < best->poc))
++			best = e;
++	}
++	if (!best)
++		return false;
++	vdec_show(c, best->frame, best->ts, best->error);
++	c->last_poc = best->poc;
++	c->have_last_poc = true;
++	best->wanted = false;
++	entry_release(best);
++	return true;
++}
++
++void h264_dpb_flush(struct vdec_ctx *c)
++{
++	c->pending = NULL;
++	while (show_first(c))
++		;
++}
++
++/*
++ * Many streams do not say how many pictures can be out of order. The first of the waiting
++ * ones can go at once when its number follows the last shown: nothing can come in between.
++ */
++static bool next_in_order(struct vdec_ctx *c)
++{
++	s32 first = VDEC_NO_POC;
++	int i, n = 0;
++
++	for (i = 0; i <= VDEC_DPB; i++)
++		if (c->dpb[i].used && c->dpb[i].wanted && &c->dpb[i] != c->pending) {
++			first = min(first, c->dpb[i].poc);
++			n++;
++		}
++	if (first == VDEC_NO_POC)
++		return false;
++	/* an IDR picture can be preceded by others that come later: rare, look at the first time */
++	if (!c->have_last_poc)
++		return c->after_idr == IDR_FIRST || n > 1;
++	return first - c->last_poc <= (c->even_poc < 8 ? 1 : 2);
++}
++
++static int dpb_count(struct vdec_ctx *c, int *wanted)
++{
++	int i, n = 0;
++
++	*wanted = 0;
++	for (i = 0; i <= VDEC_DPB; i++) {
++		n += c->dpb[i].used;
++		*wanted += c->dpb[i].used && c->dpb[i].wanted && &c->dpb[i] != c->pending;
++	}
++	return n;
++}
++
++static void sliding_window(struct vdec_ctx *c, const struct h264_sps *s)
++{
++	struct vdec_dpb *old = NULL;
++	int i, n = 0;
++
++	for (i = 0; i <= VDEC_DPB; i++) {
++		struct vdec_dpb *e = &c->dpb[i];
++
++		if (!any_ref(e))
++			continue;
++		n++;
++		if ((e->ref[0] == 1 || e->ref[1] == 1) && (!old || e->num_wrap < old->num_wrap))
++			old = e;
++	}
++	if (n >= max_t(int, s->max_num_ref_frames, 1) && old)
++		unref(old);
++}
++
++static void frame_nums(struct vdec_ctx *c, u32 frame_num, u32 max)
++{
++	int i;
++
++	for (i = 0; i <= VDEC_DPB; i++) {
++		struct vdec_dpb *e = &c->dpb[i];
++
++		if (any_ref(e))
++			e->num_wrap = e->frame_num > frame_num ? (s32)(e->frame_num - max) : (s32)e->frame_num;
++	}
++}
++
++static struct vdec_dpb *dpb_slot(struct vdec_ctx *c)
++{
++	int i;
++
++	for (i = 0; i <= VDEC_DPB; i++)
++		if (!c->dpb[i].used)
++			return &c->dpb[i];
++	/* only with a broken stream: drop the oldest */
++	h264_dpb_flush(c);
++	for (i = 0; i <= VDEC_DPB; i++)
++		if (!c->dpb[i].used)
++			return &c->dpb[i];
++	unref(&c->dpb[0]);
++	return &c->dpb[0];
++}
++
++/* Frames missing in the numbering (8.2.5.2): they take a place among the references. */
++static void fill_gap(struct vdec_ctx *c, const struct h264_sps *s, u32 frame_num)
++{
++	u32 max = 1U << s->log2_max_frame_num;
++	u32 n = (c->prev_ref_frame_num + 1) & (max - 1);
++	u32 missing = (frame_num - n) & (max - 1);
++
++	if (missing > s->max_num_ref_frames)
++		n = (frame_num - s->max_num_ref_frames) & (max - 1);
++	while (n != frame_num) {
++		struct vdec_dpb *e;
++
++		frame_nums(c, n, max);
++		sliding_window(c, s);
++		e = dpb_slot(c);
++		e->used = true;
++		e->ref[0] = e->ref[1] = 1;
++		e->frame_num = n;
++		e->top = e->bottom = e->poc = VDEC_NO_POC;
++		if (n < c->prev_frame_num)
++			c->prev_frame_num_offset += max;
++		c->prev_frame_num = n;
++		c->prev_ref_frame_num = n;
++		n = (n + 1) & (max - 1);
++	}
++}
++
++static void compute_poc(struct vdec_ctx *c, const struct h264_sps *s, const struct h264_slice *sl,
++			struct vdec_job *job)
++{
++	u32 max_fn = 1U << s->log2_max_frame_num;
++	s32 off, abs, expected = 0;
++	int i;
++
++	if (s->poc_type == 0) {
++		u32 max = 1U << s->log2_max_poc_lsb;
++		s32 msb;
++
++		if (sl->idr) {
++			c->prev_poc_msb = 0;
++			c->prev_poc_lsb = 0;
++		}
++		msb = c->prev_poc_msb;
++		if (sl->poc_lsb < c->prev_poc_lsb && c->prev_poc_lsb - sl->poc_lsb >= max / 2)
++			msb += max;
++		else if (sl->poc_lsb > c->prev_poc_lsb && sl->poc_lsb - c->prev_poc_lsb > max / 2)
++			msb -= max;
++		job->top = msb + sl->poc_lsb;
++		job->bottom = job->top + sl->delta_poc_bottom;	/* 0 in a field */
++		if (sl->nal_ref_idc) {
++			c->prev_poc_msb = msb;
++			c->prev_poc_lsb = sl->poc_lsb;
++		}
++		return;
++	}
++	off = sl->idr ? 0 : c->prev_mmco5 ? 0 : c->prev_frame_num_offset;
++	if (!sl->idr && !c->prev_mmco5 && c->prev_frame_num > sl->frame_num)
++		off += max_fn;
++	c->prev_frame_num_offset = off;
++	if (s->poc_type == 2) {
++		job->top = sl->idr ? 0 : 2 * (off + (s32)sl->frame_num) - !sl->nal_ref_idc;
++		job->bottom = job->top;
++		return;
++	}
++	abs = s->num_ref_frames_in_poc_cycle ? off + sl->frame_num : 0;
++	if (!sl->nal_ref_idc && abs > 0)
++		abs--;
++	if (abs > 0) {
++		int n = s->num_ref_frames_in_poc_cycle, in = (abs - 1) % n;
++		s32 delta = 0;
++
++		for (i = 0; i < n; i++)
++			delta += s->offset_for_ref_frame[i];
++		expected = (abs - 1) / n * delta;
++		for (i = 0; i <= in; i++)
++			expected += s->offset_for_ref_frame[i];
++	}
++	if (!sl->nal_ref_idc)
++		expected += s->offset_for_non_ref_pic;
++	job->top = expected + sl->delta_poc[0];
++	job->bottom = job->top + s->offset_for_top_to_bottom_field + sl->delta_poc[1];	/* 0 in a field */
++}
++
++/* Order of the lists: "key" ascending */
++struct item {
++	struct vdec_dpb *e;
++	s64 key;
++};
++
++static int by_key(const void *a, const void *b)
++{
++	s64 x = ((const struct item *)a)->key, y = ((const struct item *)b)->key;
++
++	return x < y ? -1 : x > y;
++}
++
++static struct vdec_ref make_ref(const struct vdec_dpb *e)
++{
++	return (struct vdec_ref) {
++		.frame = e->frame, .top = e->top, .bottom = e->bottom,
++		.fields = e->fields, .mbaff = e->mbaff,
++	};
++}
++
++static int make_list(struct vdec_ref *out, struct item *it, int n)
++{
++	int i;
++
++	sort(it, n, sizeof(*it), by_key, NULL);
++	for (i = 0; i < n && i < VDEC_LIST; i++) {
++		const struct vdec_dpb *e = it[i].e;
++
++		out[i] = make_ref(e);
++		out[i].lt = e->ref[0] == 2;
++		out[i].pic_num = out[i].lt ? e->lt_idx : e->num_wrap;
++	}
++	return i;
++}
++
++/*
++ * References of a field (8.2.4.2.5): from the ordered frames, one field with the parity
++ * of the current one, one with the other parity, and so on; then what is left.
++ */
++static int field_list(struct vdec_ref *out, struct item *it, int n, int kind, bool bottom, int count)
++{
++	int next[2] = { 0, 0 }, same = 1;
++
++	sort(it, n, sizeof(*it), by_key, NULL);
++	while (count < VDEC_LIST) {
++		int parity = same ? bottom : !bottom;
++		int *i = &next[same];
++		const struct vdec_dpb *e;
++
++		while (*i < n && it[*i].e->ref[parity] != kind)
++			(*i)++;
++		if (*i >= n) {
++			/* no more of this parity: is there any of the other one? */
++			int *o = &next[!same];
++
++			while (*o < n && it[*o].e->ref[!parity] != kind)
++				(*o)++;
++			if (*o >= n)
++				break;
++			same = !same;
++			continue;
++		}
++		e = it[(*i)++].e;
++		out[count] = make_ref(e);
++		out[count].lt = kind == 2;
++		out[count].pic_num = 2 * (kind == 2 ? (s32)e->lt_idx : e->num_wrap) + same;
++		out[count++].bottom_field = parity;
++		same = !same;
++	}
++	return count;
++}
++
++static void ref_lists(struct vdec_ctx *c, struct vdec_job *job)
++{
++	/* 0-2: short term for P, B list 0, B list 1; 3-5: the same, long term */
++	struct item it[6][VDEC_DPB + 1];
++	bool field = job->sl->field;
++	int i, k, n[6] = { 0 };
++
++	for (i = 0; i <= VDEC_DPB; i++) {
++		struct vdec_dpb *e = &c->dpb[i];
++		s64 d = (s64)e->poc - job->poc;
++
++		if (field ? e->used && (e->ref[0] == 1 || e->ref[1] == 1) : frame_ref(e, 1)) {
++			it[0][n[0]++] = (struct item) { e, -(s64)e->num_wrap };
++			if (e->frame) {
++				/*
++				 * First the past from the nearest, then the future; the opposite
++				 * for list 1. The first field of this frame is in the past.
++				 */
++				bool past = field ? d <= 0 : d < 0;
++
++				it[1][n[1]++] = (struct item) { e, past ? -d : (1LL << 40) + d };
++				it[2][n[2]++] = (struct item) { e, past ? (1LL << 40) - d : d };
++			}
++		}
++		if (field ? e->used && (e->ref[0] == 2 || e->ref[1] == 2) : frame_ref(e, 2)) {
++			it[3][n[3]++] = (struct item) { e, e->lt_idx };
++			it[4][n[4]++] = (struct item) { e, e->lt_idx };
++			it[5][n[5]++] = (struct item) { e, e->lt_idx };
++		}
++	}
++	for (k = 0; k < 3; k++) {
++		struct vdec_ref *out = k == 0 ? job->p : k == 1 ? job->b0 : job->b1;
++		int *len = k == 0 ? &job->np : k == 1 ? &job->nb0 : &job->nb1;
++
++		if (field) {
++			*len = field_list(out, it[k], n[k], 1, job->sl->bottom, 0);
++			*len = field_list(out, it[k + 3], n[k + 3], 2, job->sl->bottom, *len);
++		} else {
++			*len = make_list(out, it[k], n[k]);
++			*len += make_list(out + *len, it[k + 3], n[k + 3]);
++		}
++	}
++	if (job->nb1 > 1 && !memcmp(job->b0, job->b1, job->nb1 * sizeof(job->b0[0])))
++		swap(job->b1[0], job->b1[1]);
++}
++
++/* Is this the other field of the frame that waits? */
++static bool second_field(struct vdec_ctx *c, const struct h264_slice *sl)
++{
++	const struct vdec_dpb *e = c->pending;
++
++	return e && sl->field && !sl->idr && e->frame_num == sl->frame_num &&
++	       (sl->bottom ? e->bottom : e->top) == VDEC_NO_POC && e->orig_ref == !!sl->nal_ref_idc;
++}
++
++int h264_start_picture(struct vdec_ctx *c, struct vdec_frame *cur, struct vdec_job *job)
++{
++	const struct h264_slice *sl = &c->sl;
++	const struct h264_pps *p = &c->pps[sl->pps_id];
++	const struct h264_sps *s = &c->active;
++	u32 max = 1U << s->log2_max_frame_num;
++
++	memset(job, 0, sizeof(*job));
++	job->sps = s;
++	job->pps = p;
++	job->sl = sl;
++	job->cur = cur;
++	if (second_field(c, sl)) {
++		job->first = c->pending;
++		job->cur = c->pending->frame;
++	}
++	c->pending = NULL;			/* without its other field the frame is complete as it is */
++
++	if (sl->idr) {
++		h264_dpb_flush(c);
++		h264_dpb_clear(c);
++		c->prev_ref_frame_num = 0;
++	} else if (sl->frame_num != c->prev_ref_frame_num &&
++		   sl->frame_num != ((c->prev_ref_frame_num + 1) & (max - 1))) {
++		if (!s->gaps_allowed)
++			dev_dbg(c->vd->dev, "frame_num %u after %u\n", sl->frame_num, c->prev_ref_frame_num);
++		fill_gap(c, s, sl->frame_num);
++	}
++	frame_nums(c, sl->frame_num, max);
++	compute_poc(c, s, sl, job);
++	if (sl->field) {
++		job->poc = sl->bottom ? job->bottom : job->top;
++		if (sl->bottom)
++			job->top = VDEC_NO_POC;
++		else
++			job->bottom = VDEC_NO_POC;
++	} else {
++		job->poc = min(job->top, job->bottom);
++	}
++	ref_lists(c, job);
++	job->fallback = c->last_ref ? c->last_ref : job->cur;
++
++	if (p->scaling_present) {
++		job->sl4 = p->sl4;
++		job->sl8 = p->sl8;
++	} else if (s->scaling_present) {
++		job->sl4 = s->sl4;
++		job->sl8 = s->sl8;
++	}
++	return 0;
++}
++
++/* Which fields of e have this PicNum (or LongTermPicNum) for the current picture: mask */
++static int find_num(const struct vdec_dpb *e, const struct h264_slice *sl, int kind, s32 num)
++{
++	s32 n = kind == 2 ? (s32)e->lt_idx : e->num_wrap;
++	int i, mask = 0;
++
++	if (!e->used)
++		return 0;
++	if (!sl->field)
++		return frame_ref(e, kind) && n == num ? 3 : 0;
++	for (i = 0; i < 2; i++)
++		if (e->ref[i] == kind && 2 * n + (i == sl->bottom) == num)
++			mask |= 1 << i;
++	return mask;
++}
++
++static void set_ref(struct vdec_dpb *e, int mask, int kind)
++{
++	if (mask & 1)
++		e->ref[0] = kind;
++	if (mask & 2)
++		e->ref[1] = kind;
++	entry_release(e);
++}
++
++/* The index is needed by another frame */
++static void free_lt_idx(struct vdec_ctx *c, u32 idx, const struct vdec_dpb *keep)
++{
++	int i;
++
++	for (i = 0; i <= VDEC_DPB; i++) {
++		struct vdec_dpb *e = &c->dpb[i];
++
++		if (e != keep && e->used && (e->ref[0] == 2 || e->ref[1] == 2) && e->lt_idx == idx)
++			set_ref(e, (e->ref[0] == 2) | (e->ref[1] == 2) << 1, 0);
++	}
++}
++
++/* "cur" is in the buffer already if this is a second field. */
++static void marking(struct vdec_ctx *c, const struct h264_sps *s, const struct h264_slice *sl,
++		    struct vdec_dpb *cur, bool second, bool *mmco5)
++{
++	int i, k, mask, mine = !sl->field ? 3 : sl->bottom ? 2 : 1;
++	s32 cur_num = sl->field ? 2 * sl->frame_num + 1 : sl->frame_num;
++
++	if (sl->idr) {
++		c->max_lt_idx = sl->long_term_reference ? 0 : -1;
++		set_ref(cur, mine, sl->long_term_reference ? 2 : 1);
++		return;
++	}
++	if (!sl->num_mmco) {
++		if (!second || !any_ref(cur))
++			sliding_window(c, s);
++		set_ref(cur, mine, 1);
++		return;
++	}
++	set_ref(cur, mine, 1);
++	for (k = 0; k < sl->num_mmco && sl->num_mmco != 0xff; k++) {
++		const struct h264_mmco *m = &sl->mmco[k];
++		s32 num = cur_num - (s32)(m->a + 1);
++
++		switch (m->op) {
++		case 1:
++		case 2:
++			for (i = 0; i <= VDEC_DPB; i++) {
++				struct vdec_dpb *e = &c->dpb[i];
++
++				mask = find_num(e, sl, m->op, m->op == 1 ? num : (s32)m->a);
++				if (e == cur)
++					mask &= ~mine;
++				if (mask)
++					set_ref(e, mask, 0);
++			}
++			break;
++		case 3:
++			for (i = 0; i <= VDEC_DPB; i++) {
++				struct vdec_dpb *e = &c->dpb[i];
++
++				mask = find_num(e, sl, 1, num);
++				if (e == cur)
++					mask &= ~mine;
++				if (!mask)
++					continue;
++				/* the other field of the frame can have the index already */
++				if ((e->ref[0] == 2 || e->ref[1] == 2) && e->lt_idx != m->b)
++					set_ref(e, (e->ref[0] == 2) | (e->ref[1] == 2) << 1, 0);
++				free_lt_idx(c, m->b, e);
++				e->lt_idx = m->b;
++				set_ref(e, mask, 2);
++				break;
++			}
++			break;
++		case 4:
++			c->max_lt_idx = (s32)m->a - 1;
++			for (i = 0; i <= VDEC_DPB; i++) {
++				struct vdec_dpb *e = &c->dpb[i];
++
++				if (e->used && (e->ref[0] == 2 || e->ref[1] == 2) &&
++				    (s32)e->lt_idx > c->max_lt_idx)
++					set_ref(e, (e->ref[0] == 2) | (e->ref[1] == 2) << 1, 0);
++			}
++			break;
++		case 5:
++			c->max_lt_idx = -1;
++			*mmco5 = true;
++			for (i = 0; i <= VDEC_DPB; i++)
++				if (&c->dpb[i] != cur && c->dpb[i].used)
++					unref(&c->dpb[i]);
++			break;
++		case 6:
++			free_lt_idx(c, m->b, cur);
++			cur->lt_idx = m->b;
++			set_ref(cur, mine, 2);
++			break;
++		}
++	}
++}
++
++void h264_end_picture(struct vdec_ctx *c, struct vdec_job *job, u64 ts, bool error)
++{
++	const struct h264_sps *s = &c->active;
++	const struct h264_slice *sl = job->sl;
++	int n, wanted, reorder = s->num_reorder;
++	struct vdec_dpb local = {
++		.used = true, .frame = job->cur, .wanted = true, .top = job->top, .bottom = job->bottom,
++		.poc = job->poc, .frame_num = sl->frame_num, .ts = ts, .error = error,
++		.fields = sl->field, .mbaff = s->mbaff && !sl->field, .orig_ref = sl->nal_ref_idc,
++	};
++	struct vdec_dpb *cur = job->first ? job->first : &local;
++	bool mmco5 = false;
++
++	job->cur->in_dpb = true;
++	if (job->first) {
++		if (sl->bottom)
++			cur->bottom = job->bottom;
++		else
++			cur->top = job->top;
++		cur->poc = min(cur->poc, job->poc);
++		cur->error |= error;
++	}
++	if (sl->nal_ref_idc)
++		marking(c, s, sl, cur, job->first, &mmco5);
++	if (mmco5) {
++		/* like an IDR for what follows */
++		h264_dpb_flush(c);
++		c->have_last_poc = false;
++		if (cur->top != VDEC_NO_POC)
++			cur->top -= job->poc;
++		if (cur->bottom != VDEC_NO_POC)
++			cur->bottom -= job->poc;
++		cur->poc = 0;
++		cur->frame_num = 0;
++		c->prev_poc_msb = 0;
++		c->prev_poc_lsb = sl->field && sl->bottom ? 0 : cur->top;
++	}
++	c->prev_mmco5 = mmco5;
++	c->prev_frame_num = mmco5 ? 0 : sl->frame_num;
++	if (mmco5)
++		c->prev_frame_num_offset = 0;
++	if (sl->nal_ref_idc) {
++		c->prev_ref_frame_num = mmco5 ? 0 : sl->frame_num;
++		c->last_ref = job->cur;
++	}
++	if (c->delay_en->val)
++		reorder = min(reorder, c->delay->val);
++
++	if (!job->first) {
++		if (!sl->idr && (c->after_idr == IDR_UNKNOWN || cur->poc < 0))
++			c->after_idr = cur->poc < 0 ? IDR_NOT_FIRST : IDR_FIRST;
++		/* frames are numbered by one or, much more often, by two */
++		if (cur->poc & 1)
++			c->even_poc = 0;
++		else if (c->even_poc < 8)
++			c->even_poc++;
++		/* Baseline streams are almost always in order, whatever numbers they use */
++		if (sl->idr || mmco5 || cur->poc > c->max_poc) {
++			c->max_poc = cur->poc;
++			if (c->in_order < 16)
++				c->in_order++;
++		} else {
++			c->in_order = 0;
++		}
++		cur = dpb_slot(c);
++		*cur = local;
++		/* the frame can be shown when the other field is there too */
++		if (sl->field)
++			c->pending = cur;
++	}
++	if (s->profile == 66 && c->in_order == 16)
++		reorder = 0;
++
++	for (;;) {
++		n = dpb_count(c, &wanted);
++		if (!wanted || (wanted <= reorder && n <= s->dpb_size && !next_in_order(c)))
++			break;
++		show_first(c);
++	}
++}
+diff --git a/drivers/media/platform/mediatek/mt6739-vdec/vdec-hw.c b/drivers/media/platform/mediatek/mt6739-vdec/vdec-hw.c
+new file mode 100644
+index 0000000..d69348c
+--- /dev/null
++++ b/drivers/media/platform/mediatek/mt6739-vdec/vdec-hw.c
+@@ -0,0 +1,493 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * H.264 decoder of the MT6739: registers.
++ *
++ * The block reads the bitstream by itself, slice headers after the first one included, and
++ * decodes a whole picture for each start. The first header is read here through its bit
++ * reader, because the reordering of the references and the prediction weights are parsed by
++ * the hardware and need the right position. The register names are not known: the sequences
++ * are the ones of the stock software.
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/pm_runtime.h>
++#include "vdec.h"
++
++/* blocks */
++#define VLD	0x0000
++#define TOP	0x0800
++#define MC	0x1000
++#define AVLD	0x2000
++#define AMV	0x3000
++#define PP	0x4000
++#define MISC	0x5000
++
++/* venc_global_con */
++#define CG_SET	0x04
++#define CG_CLR	0x08
++#define CG_LARB	BIT(0)
++#define CG_VENC	BIT(4)
++#define CG_VDEC	BIT(12)
++#define VCODEC_CLK	0x10
++#define VCODEC_SEL	0x20
++#define SEL_VDEC	2
++
++static u32 rd(struct vdec_dev *vd, u32 reg)
++{
++	return readl(vd->regs + reg);
++}
++
++static void wr(struct vdec_dev *vd, u32 reg, u32 v)
++{
++	writel(v, vd->regs + reg);
++}
++
++static void upd(struct vdec_dev *vd, u32 reg, u32 clr, u32 set)
++{
++	wr(vd, reg, (rd(vd, reg) & ~clr) | set);
++}
++
++int vdec_hw_power(struct vdec_dev *vd, bool on)
++{
++	int i, ret;
++	u32 v;
++
++	if (!on) {
++		writel(0, vd->gcon + VCODEC_SEL);
++		writel(CG_LARB | CG_VENC | CG_VDEC, vd->gcon + CG_CLR);
++		pm_runtime_put_sync(vd->dev);
++		return 0;
++	}
++	ret = pm_runtime_resume_and_get(vd->dev);
++	if (ret)
++		return ret;
++	writel(0xf, vd->mmsys + 0x108);			/* smi common and its links */
++	writel(CG_LARB | CG_VENC | CG_VDEC, vd->gcon + CG_SET);
++	for (i = 0; i < 32; i++)
++		writel(0, vd->larb + 0x380 + i * 4);	/* physical addresses */
++	writel(SEL_VDEC, vd->gcon + VCODEC_SEL);
++	ret = readl_poll_timeout(vd->gcon + VCODEC_SEL, v, v == SEL_VDEC, 1, 1000);
++	if (ret) {
++		dev_err(vd->dev, "the decoder does not answer (%#x)\n", v);
++		vdec_hw_power(vd, false);
++		return ret;
++	}
++	writel(1, vd->gcon + VCODEC_CLK);
++	return 0;
++}
++
++irqreturn_t vdec_hw_irq(int irq, void *data)
++{
++	struct vdec_dev *vd = data;
++
++	vd->status = rd(vd, MISC + 0xa4);
++	if (!(vd->status & BIT(16)))
++		return IRQ_NONE;
++	upd(vd, MISC + 0xa4, 0, 0x11);
++	upd(vd, MISC + 0xa4, 0x10, 0);
++	complete(&vd->done);
++	return IRQ_HANDLED;
++}
++
++static void wait_vld(struct vdec_dev *vd)
++{
++	u32 v;
++
++	if (rd(vd, VLD + 0xf4) & BIT(15))
++		readl_poll_timeout(vd->regs + VLD + 0xf4, v, v & 1, 1, 1000);
++}
++
++static void hw_reset(struct vdec_dev *vd)
++{
++	wait_vld(vd);
++	wr(vd, VLD + 0x108, 0x101);
++	wr(vd, MISC + 0x84, 2);
++	upd(vd, MISC + 0x00, 0x003fffff, 0x801ff0);
++	wr(vd, MISC + 0xc8, 0x1f7);
++	wr(vd, MISC + 0xcc, 0x53e30180);
++	wr(vd, MISC + 0x178, 0xffffffe1);
++	wr(vd, MISC + 0xf4, 0);
++	wr(vd, MISC + 0x84, 2);
++	wr(vd, VLD + 0x108, 0);
++	wr(vd, MISC + 0xec, 1);
++	wr(vd, MISC + 0x04, 0x10);
++	wr(vd, MISC + 0x160, 0x65ff10);
++}
++
++/* Points the bit reader at the start of the bitstream. */
++static int hw_bitstream(struct vdec_dev *vd, dma_addr_t start, size_t len)
++{
++	u32 end = start + len + 0x100, v;
++
++	wr(vd, VLD + 0xc0, 0x40000);
++	wr(vd, AVLD + 0x84, 0xae00e007);
++	upd(vd, TOP + 0x54, 0, 1);
++	wr(vd, MC + 0x24, 6);
++	wr(vd, VLD + 0xb4, start >> 6);
++	wr(vd, VLD + 0xb8, end >> 6);
++	upd(vd, VLD + 0xec, 0, 0x10000000);
++	wr(vd, TOP + 0x28, vd->vld_work_pa);
++	wr(vd, AVLD + 0x28c, 1);
++	wr(vd, AVLD + 0x28c, 0);
++
++	wait_vld(vd);
++	upd(vd, VLD + 0x110, 0, 1);
++	wr(vd, VLD + 0xb0, start);
++	wr(vd, VLD + 0xb0, start);
++	wr(vd, VLD + 0x110, end);
++	wr(vd, AVLD + 0x28c, 1);
++	wr(vd, VLD + 0x108, 0x100);
++	wr(vd, VLD + 0x108, 0);
++	wr(vd, VLD + 0xcc, 0);
++	wr(vd, VLD + 0x8c, 0x100000);
++	if (readl_poll_timeout(vd->regs + VLD + 0xe8, v, v & 1, 1, 10000))
++		return -ETIMEDOUT;
++	wr(vd, VLD + 0x8c, 0x800000);
++	wr(vd, AVLD + 0x28c, 0);
++	rd(vd, AVLD);
++	return 0;
++}
++
++/* The next 32 bits, then moves ahead by n (1-32) */
++static u32 hw_bits(struct vdec_dev *vd, int n)
++{
++	u32 v = rd(vd, AVLD);
++
++	rd(vd, AVLD + n * 4);
++	return v;
++}
++
++static void hw_skip(struct vdec_dev *vd, u32 n)
++{
++	for (; n > 32; n -= 32)
++		hw_bits(vd, 32);
++	if (n)
++		hw_bits(vd, n);
++}
++
++static int hw_start_code(struct vdec_dev *vd, u32 *nal)
++{
++	u32 v;
++
++	if ((rd(vd, AVLD) & 0xffffff00) != 0x100 || rd(vd, AVLD + 0x84) & BIT(31)) {
++		wr(vd, AVLD + 0x2d8, 1);
++		if (readl_poll_timeout(vd->regs + AVLD + 0x2d8, v, !(v & 1), 1, 10000) &&
++		    !(rd(vd, AVLD + 0x2c8) & 0x800))
++			return -ETIMEDOUT;
++	}
++	*nal = hw_bits(vd, 32) & 0xff;
++	return 0;
++}
++
++static const u8 zigzag4[16] = { 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 };
++
++static const u8 zigzag8[64] = {
++	0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
++	12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
++	35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
++	58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
++};
++
++/* The hardware wants the rows of the matrix, the stream has the zig-zag order. */
++static void write_list(struct vdec_dev *vd, u32 at, const u8 *zz, int n)
++{
++	const u8 *scan = n == 16 ? zigzag4 : zigzag8;
++	u8 l[64];
++	int i;
++
++	for (i = 0; i < n; i++)
++		l[scan[i]] = zz[i];
++	for (i = 0; i < n; i += 4) {
++		wr(vd, VLD + 0x260, at + i + 0x200);
++		wr(vd, VLD + 0x264, l[i] << 24 | l[i + 1] << 16 | l[i + 2] << 8 | l[i + 3]);
++		wr(vd, VLD + 0x260, at + i + 0x100);
++	}
++}
++
++/* How the reference was coded, and which field comes first */
++static u32 ref_flags(const struct vdec_ref *r)
++{
++	return r->mbaff << 18 | r->fields << 19 | r->lt << 20 |
++	       (r->top <= r->bottom && r->top != VDEC_NO_POC) << 21;
++}
++
++/* In a field every reference is one field: top or bottom, with its own number. */
++static u32 field_flags(const struct vdec_ref *r)
++{
++	return r->mbaff << 18 | r->fields << 19 | r->lt << 20 | r->bottom_field << 22;
++}
++
++static u32 field_poc(const struct vdec_ref *r)
++{
++	return (r->bottom_field ? r->bottom : r->top) & 0x3ffff;
++}
++
++static void field_references(struct vdec_dev *vd, struct vdec_job *j)
++{
++	u32 fall = j->fallback->pa, bottom = 0;
++	u32 mv_bottom = j->sps->direct_8x8 ? 2 : 4;
++	int i;
++
++	for (i = 0; i < j->np; i++) {
++		const struct vdec_ref *r = &j->p[i];
++
++		wr(vd, MC + 0x3dc + i * 4, r->frame ? r->frame->pa : fall);
++		wr(vd, AVLD + 0xa8 + i * 4, (r->pic_num & 0x7ffff) | r->lt << 19);
++		wr(vd, AMV + i * 4, (r->frame ? r->frame : j->fallback)->index << 23 | field_flags(r));
++		bottom |= (u32)r->bottom_field << i;
++	}
++	wr(vd, MC + 0x564, bottom);
++
++	wr(vd, AMV + 0x200, j->poc & 0x3ffff);
++
++	for (bottom = 0, i = 0; i < j->nb0; i++) {
++		const struct vdec_ref *r = &j->b0[i];
++
++		wr(vd, MC + 0x45c + i * 4, r->frame->pa);
++		wr(vd, AVLD + 0x128 + i * 4, (r->pic_num & 0x7ffff) | r->lt << 19);
++		wr(vd, AMV + 0x80 + i * 4, r->frame->index << 23 | field_flags(r) | field_poc(r));
++		bottom |= (u32)r->bottom_field << i;
++	}
++	wr(vd, MC + 0x568, bottom);
++	for (bottom = 0, i = 0; i < j->nb1; i++) {
++		const struct vdec_ref *r = &j->b1[i];
++
++		wr(vd, MC + 0x4dc + i * 4, r->frame->pa);
++		wr(vd, AVLD + 0x1a8 + i * 4, (r->pic_num & 0x7ffff) | r->lt << 19);
++		wr(vd, AMV + 0x100 + i * 4, r->frame->index << 23 | field_flags(r) | field_poc(r));
++		wr(vd, AMV + 0x180 + i * 4, (r->frame->mv_pa >> 4) + (r->bottom_field ? mv_bottom : 0));
++		bottom |= (u32)r->bottom_field << i;
++	}
++	wr(vd, MC + 0x56c, bottom);
++}
++
++static void hw_references(struct vdec_dev *vd, struct vdec_job *j)
++{
++	const struct h264_sps *s = j->sps;
++	u32 y = j->cur->pa, fall = j->fallback->pa, v;
++	bool field = j->sl->field;
++	int i;
++
++	wr(vd, MC + 0x564, 0);
++	wr(vd, AVLD + 0x228, 1);
++	readl_poll_timeout(vd->regs + AVLD + 0x228, v, !(v & 1), 1, 1000);
++	wr(vd, AVLD + 0xa0, 1 << (s->log2_max_frame_num + field));
++	wr(vd, AVLD + 0xa4, field ? 2 * j->sl->frame_num + 1 : j->sl->frame_num);
++	for (i = 0; i < 32; i++) {
++		wr(vd, MC + 0x3dc + i * 4, y);
++		wr(vd, AMV + i * 4, 0);
++	}
++	for (i = 0; i < 32; i++) {
++		wr(vd, MC + 0x3dc + i * 4, fall);
++		wr(vd, AMV + 0x180 + i * 4, j->cur->mv_pa >> 4);
++	}
++	wr(vd, MC + 0x568, 0);
++	wr(vd, MC + 0x56c, 0);
++	for (i = 0; i < 32; i++) {
++		wr(vd, MC + 0x45c + i * 4, fall);
++		wr(vd, MC + 0x4dc + i * 4, fall);
++		wr(vd, AMV + 0x80 + i * 4, 0);
++		wr(vd, AMV + 0x100 + i * 4, 0);
++	}
++	if (s->direct_8x8 && (j->nb0 || j->nb1))
++		upd(vd, AMV + 0x220, 0, 0x20);
++	if (field) {
++		field_references(vd, j);
++		return;
++	}
++	for (i = 0; i < min(j->np, 16); i++) {
++		const struct vdec_ref *r = &j->p[i];
++		u32 idx = (r->frame ? r->frame : j->fallback)->index << 23 | ref_flags(r);
++
++		wr(vd, MC + 0x3dc + i * 4, r->frame ? r->frame->pa : fall);
++		wr(vd, AVLD + 0xa8 + i * 4, (r->pic_num & 0x7ffff) | r->lt << 19);
++		wr(vd, AMV + i * 8, idx);
++		wr(vd, AMV + i * 8 + 4, idx | 0x400000);
++	}
++
++	wr(vd, AMV + 0x204, j->top & 0x3ffff);
++	wr(vd, AMV + 0x208, j->bottom & 0x3ffff);
++	wr(vd, AMV + 0x200, j->poc & 0x3ffff);
++
++	for (i = 0; i < min(j->nb0, 16); i++) {
++		const struct vdec_ref *r = &j->b0[i];
++		u32 idx = r->frame->index << 23 | ref_flags(r);
++
++		wr(vd, MC + 0x45c + i * 4, r->frame->pa);
++		wr(vd, AVLD + 0x128 + i * 4, (r->pic_num & 0x7ffff) | r->lt << 19);
++		wr(vd, AMV + 0x80 + i * 8, idx | (r->top & 0x3ffff));
++		wr(vd, AMV + 0x84 + i * 8, idx | 0x400000 | (r->bottom & 0x3ffff));
++	}
++	for (i = 0; i < min(j->nb1, 16); i++) {
++		const struct vdec_ref *r = &j->b1[i];
++		u32 idx = r->frame->index << 23 | ref_flags(r);
++
++		wr(vd, MC + 0x4dc + i * 4, r->frame->pa);
++		wr(vd, AVLD + 0x1a8 + i * 4, (r->pic_num & 0x7ffff) | r->lt << 19);
++		wr(vd, AMV + 0x100 + i * 8, idx | (r->top & 0x3ffff));
++		wr(vd, AMV + 0x104 + i * 8, idx | 0x400000 | (r->bottom & 0x3ffff));
++		wr(vd, AMV + 0x180 + i * 8, r->frame->mv_pa >> 4);
++		wr(vd, AMV + 0x184 + i * 8, (r->frame->mv_pa >> 4) + (s->direct_8x8 ? 2 : 4));
++	}
++}
++
++static void hw_headers(struct vdec_dev *vd, struct vdec_job *j)
++{
++	const struct h264_sps *s = j->sps;
++	const struct h264_pps *p = j->pps;
++	const struct h264_slice *sl = j->sl;
++	int i;
++
++	if (j->sl4) {
++		for (i = 0; i < 6; i++)
++			write_list(vd, i * 16, j->sl4[i], 16);
++		write_list(vd, 0x60, j->sl8[0], 64);
++		write_list(vd, 0xa0, j->sl8[1], 64);
++	}
++	wr(vd, AVLD + 0x88, s->chroma_format_idc | (s->log2_max_frame_num - 4) << 2 | s->poc_type << 6 |
++	   (s->log2_max_poc_lsb ? s->log2_max_poc_lsb - 4 : 0) << 8 |
++	   s->delta_pic_order_always_zero << 12 | (s->max_num_ref_frames & 0x1f) << 13 |
++	   s->frame_mbs_only << 18 | s->mbaff << 19 | s->direct_8x8 << 20 | 0x200000);
++	wr(vd, TOP + 0x68, (s->mb_w - 1) | (s->map_h - 1) << 16);
++	wr(vd, TOP + 0x100, 0);
++	wr(vd, AVLD + 0x90, p->cabac | p->pic_order_present << 1 | p->weighted_pred << 2 |
++	   p->weighted_bipred_idc << 3 | (p->init_qp & 0x3f) << 5 | (p->chroma_qp_offset & 0x1f) << 11 |
++	   p->deblocking_control << 16 | p->constrained_intra << 17 | p->transform_8x8 << 18 |
++	   (p->chroma_qp_offset2 & 0x1f) << 19);
++	wr(vd, AVLD + 0x94, p->num_ref_idx[0] | p->num_ref_idx[1] << 5 |
++	   (j->sl4 ? 0xff << 10 | 1 << 18 : 0));
++	upd(vd, AVLD + 0x8c, 0x1ffff, sl->first_mb & 0x1fff);
++	upd(vd, AVLD + 0x98, ~0x1fff, (sl->type & 0xf) << 13 | sl->field << 17 | sl->bottom << 18 |
++	    sl->direct_spatial << 19 | sl->num_ref_idx[0] << 20 | (u32)sl->num_ref_idx[1] << 25);
++}
++
++static void hw_start(struct vdec_dev *vd, struct vdec_ctx *c, struct vdec_job *j)
++{
++	const struct h264_slice *sl = j->sl;
++	u32 y = j->cur->pa, w = c->w, h = c->h, v;
++	u32 luma = w * ALIGN(h, 32), total = luma * 3 / 2;
++	u32 mv_lo = ~0U, mv_hi = 0, coded_h = sl->field ? h / 2 : h;
++	int i;
++
++	for (i = 0; i < c->nframes; i++) {
++		mv_lo = min_t(u32, mv_lo, c->frames[i].mv_pa);
++		mv_hi = max_t(u32, mv_hi, c->frames[i].mv_pa + c->mv_size);
++	}
++	if (j->sps->direct_8x8)
++		upd(vd, AMV + 0x220, 0, 0x20);
++	wr(vd, MISC + 0x04, 3);
++	wr(vd, MC + 0x90, 4);
++	wr(vd, TOP + 0x58, 0xffffffff);
++	wr(vd, MC + 0x208, w);
++	wr(vd, MC + 0x20c, h);
++	wr(vd, MISC + 0x04, 0x10);
++	wr(vd, TOP + 0x70, w | h << 16);
++	wr(vd, AVLD + 0x280, 0x3fdfbcff);
++	/* where the picture goes */
++	wr(vd, MC + 0x220, 1);
++	wr(vd, MC + 0x224, y >> 9);
++	wr(vd, MC + 0x228, (y + luma) >> 8);
++	wr(vd, MC + 0x250, 1);
++	wr(vd, MC + 0x238, 3);
++	wr(vd, MC + 0x260, w / 16 - 1);
++	wr(vd, MC + 0x264, coded_h / 16 - 1);
++	wr(vd, MC + 0x22c, w / 16);
++	wr(vd, MC + 0x850, (y + total) >> 4);
++	wr(vd, MC + 0x854, y >> 4);
++	wr(vd, MC + 0x858, 1);
++	wr(vd, MC + 0x5e4, 0x20000);
++	wr(vd, MC + 0x560, y);
++	wr(vd, MC + 0x55c, luma);
++	wr(vd, MC + 0x980, w / 16);
++	wr(vd, AVLD + 0x2c8, 0xf900a03b);
++	wr(vd, AMV + 0x20c, (j->cur->mv_pa >> 4) + (sl->bottom ? (j->sps->direct_8x8 ? 2 : 4) : 0));
++	wr(vd, AVLD + 0x9c, (sl->qp_delta & 0x7f) | sl->disable_deblocking << 7 | (sl->alpha & 0xf) << 9 |
++	   (sl->beta & 0xf) << 13 | sl->nal_ref_idc << 17 | sl->idr << 19 | sl->cabac_init_idc << 20);
++	if (j->pps->cabac)
++		wr(vd, AVLD + 0x234, 1);
++	readl_poll_timeout(vd->regs + AVLD + 0x25c, v, !(v & BIT(25)), 1, 1000);
++	upd(vd, MC + 0x5e4, 0, 0x1000);
++	upd(vd, MC + 0x920, 0, 0x1000000);
++	upd(vd, MC + 0x768, 7, 4);
++	upd(vd, MISC + 0xf0, 0, 1);
++	wr(vd, TOP + 0x6c, w * coded_h / 256);
++	wr(vd, TOP + 0x50, 0xffffffff);
++	wr(vd, MC + 0xa20, vd->work2_pa);
++	wr(vd, MC + 0xa24, vd->work1_pa);
++	wr(vd, AVLD + 0x2d0, 0x1201);
++	wr(vd, AVLD + 0x2d4, 0x204008);
++	upd(vd, TOP + 0x9c, 0x1fff, 0x400);
++	/* limits of the memory that it can write */
++	upd(vd, MISC + 0x28, 0, 1);
++	wr(vd, MISC + 0x3c, y);
++	wr(vd, MISC + 0x40, y + total);
++	wr(vd, MISC + 0x54, mv_lo);
++	wr(vd, MISC + 0x58, mv_hi);
++	wr(vd, AVLD + 0x84, 0xae00e007);
++	reinit_completion(&vd->done);
++	wr(vd, AVLD + 0x238, 1);
++}
++
++static int hw_trigger(struct vdec_dev *vd, u32 reg)
++{
++	u32 v;
++
++	wr(vd, reg, 1);
++	return readl_poll_timeout(vd->regs + reg, v, v, 1, 2000);
++}
++
++/* Decodes one picture. 0 = good, 1 = decoded with errors, negative = not decoded */
++int vdec_hw_decode(struct vdec_dev *vd, struct vdec_ctx *c, struct vdec_job *j)
++{
++	const struct h264_slice *sl = j->sl;
++	u32 nal, show, err, x, y;
++	int ret;
++
++	dma_sync_single_for_device(vd->dev, c->bs_pa, j->len, DMA_TO_DEVICE);
++	hw_reset(vd);
++	ret = hw_bitstream(vd, c->bs_pa, j->len);
++	if (ret) {
++		dev_err_ratelimited(vd->dev, "the bitstream reader does not start\n");
++		return ret;
++	}
++	ret = hw_start_code(vd, &nal);
++	if (ret || ((nal & 0x1f) != 1 && (nal & 0x1f) != 5)) {
++		dev_err_ratelimited(vd->dev, "start code not found (%d, %#x)\n", ret, nal);
++		return ret ?: -EIO;
++	}
++	hw_skip(vd, sl->pos_reorder);
++	hw_references(vd, j);
++	hw_headers(vd, j);
++	if (sl->type % 5 != 2)
++		hw_trigger(vd, AVLD + 0x22c);
++	if (sl->has_weights) {
++		upd(vd, MISC + 0xf0, 0, 1);
++		hw_trigger(vd, AVLD + 0x230);
++	}
++	show = rd(vd, AVLD);
++	hw_skip(vd, sl->pos_end - sl->pos_marking);
++	hw_start(vd, c, j);
++	dev_dbg(vd->dev, "type %u%s frame_num %u poc %d refs %d/%d/%d marking %08x\n", sl->type,
++		sl->field ? sl->bottom ? " bottom" : " top" : "", sl->frame_num,
++		j->poc, j->np, j->nb0, j->nb1, show);
++
++	if (!wait_for_completion_timeout(&vd->done, msecs_to_jiffies(60))) {
++		dev_err_ratelimited(vd->dev, "decoder timeout: mb %u,%u err %#x fin %#x sta %#x\n",
++				    rd(vd, MC + 0x28), rd(vd, MC + 0x2c), rd(vd, AVLD + 0x284),
++				    rd(vd, AVLD + 0x274), rd(vd, MISC + 0xa4));
++		return -ETIMEDOUT;
++	}
++	err = rd(vd, AVLD + 0x280) & rd(vd, AVLD + 0x284);
++	x = rd(vd, MC + 0x28);
++	y = rd(vd, MC + 0x2c);
++	if (err == 8 && rd(vd, AVLD + 0x278) >> 31)
++		err = 0;
++	if (err || x + 1 < c->w / 16 || y + 1 < c->h / (sl->field ? 32 : 16)) {
++		dev_dbg(vd->dev, "errors %#x, mb %u,%u\n", err, x, y);
++		return 1;
++	}
++	return 0;
++}
+diff --git a/drivers/media/platform/mediatek/mt6739-vdec/vdec.h b/drivers/media/platform/mediatek/mt6739-vdec/vdec.h
+new file mode 100644
+index 0000000..7d705d0
+--- /dev/null
++++ b/drivers/media/platform/mediatek/mt6739-vdec/vdec.h
+@@ -0,0 +1,234 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef MT6739_VDEC_H
++#define MT6739_VDEC_H
++
++#include <linux/completion.h>
++#include <linux/dma-mapping.h>
++#include <linux/mutex.h>
++#include <linux/workqueue.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fh.h>
++#include <media/v4l2-mem2mem.h>
++
++#define VDEC_MAX_W	1920
++#define VDEC_MAX_H	1088
++#define VDEC_MAX_FRAMES	20	/* 16 references + the current one + frames waiting to be shown */
++#define VDEC_DPB	16
++#define VDEC_LIST	32
++#define VDEC_NO_POC	0x7fffffff
++
++struct h264_sps {
++	bool valid;
++	u8 profile, constraints, level;
++	u8 chroma_format_idc, bit_depth_luma, bit_depth_chroma;
++	bool scaling_present;
++	u8 sl4[6][16], sl8[2][64];
++	u8 log2_max_frame_num, poc_type, log2_max_poc_lsb;
++	bool delta_pic_order_always_zero;
++	s32 offset_for_non_ref_pic, offset_for_top_to_bottom_field;
++	u8 num_ref_frames_in_poc_cycle;
++	s32 offset_for_ref_frame[255];
++	u8 max_num_ref_frames;
++	bool gaps_allowed, frame_mbs_only, mbaff, direct_8x8;
++	u16 mb_w, map_h;
++	u16 crop_l, crop_r, crop_t, crop_b;	/* pixels */
++	u8 dpb_size, num_reorder;
++	/* colours (VUI) */
++	bool full_range;
++	u8 primaries, transfer, matrix;
++};
++
++struct h264_pps {
++	bool valid;
++	u8 sps_id;
++	bool cabac, pic_order_present;
++	u8 num_ref_idx[2];			/* minus 1 */
++	bool weighted_pred;
++	u8 weighted_bipred_idc;
++	s8 init_qp, chroma_qp_offset, chroma_qp_offset2;
++	bool deblocking_control, constrained_intra, redundant_pic_cnt, transform_8x8;
++	bool scaling_present;
++	u8 sl_present;				/* lists written in the PPS */
++	bool has_8x8_tail;
++	u8 sl4[6][16], sl8[2][64];
++};
++
++struct h264_mmco {
++	u8 op;
++	u32 a, b;
++};
++
++struct h264_slice {
++	u8 nal_ref_idc;
++	bool idr;
++	u32 first_mb;
++	u8 type;				/* as in the stream, 0-9 */
++	u8 pps_id;
++	u32 frame_num;
++	bool field, bottom;
++	u32 idr_pic_id, poc_lsb;
++	s32 delta_poc_bottom, delta_poc[2];
++	bool direct_spatial;
++	u8 num_ref_idx[2];			/* minus 1 */
++	u8 cabac_init_idc;
++	s32 qp_delta;
++	u8 disable_deblocking;
++	s32 alpha, beta;
++	bool long_term_reference;
++	u8 num_mmco;
++	struct h264_mmco mmco[34];
++	/* positions in bits from the byte after the NAL header, without the emulation bytes */
++	u32 pos_reorder, pos_weight, pos_marking, pos_end;
++	bool has_weights;
++};
++
++/* A frame in memory: the decoder writes 16x32 tiles for Y and 16x16 for CbCr. */
++struct vdec_frame {
++	void *va, *mv;
++	dma_addr_t pa, mv_pa;
++	u8 index;
++	bool in_dpb, in_fifo;
++};
++
++struct vdec_dpb {
++	bool used;
++	struct vdec_frame *frame;		/* NULL: "non-existing" frame (gap in frame_num) */
++	u8 ref[2];				/* top, bottom field: 0 no, 1 short term, 2 long term */
++	bool fields, mbaff;			/* coded as two fields, or with mixed macroblocks */
++	bool orig_ref;
++	bool wanted;				/* still to be shown */
++	s32 top, bottom, poc;			/* VDEC_NO_POC: the field is missing */
++	u32 frame_num, lt_idx;
++	s32 num_wrap;				/* FrameNumWrap */
++	u64 ts;
++	bool error;
++};
++
++struct vdec_out {
++	struct vdec_frame *frame;
++	u64 ts;
++	bool error;
++};
++
++struct vdec_ref {
++	struct vdec_frame *frame;
++	u32 pic_num;
++	bool lt, fields, mbaff;
++	bool bottom_field;			/* in a field: which one of the frame */
++	s32 top, bottom;
++};
++
++/* Everything the hardware needs for one picture */
++struct vdec_job {
++	const struct h264_sps *sps;
++	const struct h264_pps *pps;
++	const struct h264_slice *sl;
++	struct vdec_frame *cur;
++	struct vdec_dpb *first;			/* second field: the entry of the first one */
++	s32 top, bottom, poc;
++	struct vdec_ref p[VDEC_LIST], b0[VDEC_LIST], b1[VDEC_LIST];
++	int np, nb0, nb1;
++	const u8 (*sl4)[16], (*sl8)[64];	/* scaling lists, NULL = flat */
++	struct vdec_frame *fallback;		/* for the missing references */
++	size_t len;				/* bytes in the bitstream buffer */
++};
++
++struct vdec_dev {
++	struct device *dev;
++	struct v4l2_device v4l2;
++	struct video_device vdev;
++	struct v4l2_m2m_dev *m2m;
++	struct mutex lock;			/* ioctls */
++	void __iomem *regs, *gcon, *larb, *mmsys;
++	void __iomem *mdp;
++	struct completion done;
++	u32 status;
++	struct workqueue_struct *wq;
++	/* work areas of the hardware */
++	void *vld_work, *work1, *work2;
++	dma_addr_t vld_work_pa, work1_pa, work2_pa;
++};
++
++struct vdec_ctx {
++	struct v4l2_fh fh;
++	struct vdec_dev *vd;
++	struct work_struct work;
++	struct mutex lock;			/* state below, against the ioctls */
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *min_buffers, *delay, *delay_en;
++
++	u32 src_size;
++	u32 out_w, out_h;			/* given with the format of the compressed side */
++	u32 cap_fmt;
++	u32 colorspace, xfer, ycbcr, quant;
++
++	/* stream */
++	struct h264_sps *sps;			/* [32] */
++	struct h264_pps *pps;			/* [256] */
++	struct h264_sps active;
++	bool have_active, need_idr;
++	u16 w, h;				/* size of the coded frame */
++	bool wait_capture;			/* new size: the application must prepare the buffers */
++	bool changing;				/* old frames to be given before the change */
++	bool draining, stopped;
++	wait_queue_head_t header_wq;
++
++	u8 *rbsp;
++	struct h264_slice sl, next;
++	size_t src_pos;
++
++	/* bitstream for the hardware */
++	void *bs;
++	dma_addr_t bs_pa;
++	size_t bs_size, bs_len;
++
++	/* frames */
++	struct vdec_frame frames[VDEC_MAX_FRAMES];
++	int nframes;
++	size_t frame_size, mv_size;
++	struct vdec_dpb dpb[VDEC_DPB + 1];
++	struct vdec_dpb *pending;		/* a first field that waits for the other one */
++	struct vdec_out fifo[VDEC_MAX_FRAMES];
++	int fifo_len;
++	struct vdec_frame *last_ref;
++
++	/* order of the pictures */
++	s32 prev_poc_msb;
++	u32 prev_poc_lsb;
++	u32 prev_frame_num, prev_ref_frame_num;
++	s32 prev_frame_num_offset;
++	bool prev_mmco5;
++	s32 last_poc, max_poc;			/* last shown, highest decoded */
++	bool have_last_poc;
++	enum { IDR_UNKNOWN, IDR_FIRST, IDR_NOT_FIRST } after_idr;
++	u8 in_order, even_poc;
++	s32 max_lt_idx;				/* -1 = none */
++
++	struct vdec_job job;
++	u32 sequence;
++	unsigned int pics, errors, shown;
++	u64 hw_ns, copy_ns;
++};
++
++/* vdec-h264.c */
++int h264_unescape(const u8 *src, size_t len, u8 *dst, size_t max);
++int h264_parse_sps(struct vdec_ctx *c, const u8 *d, size_t n);
++int h264_parse_pps(struct vdec_ctx *c, const u8 *d, size_t n);
++int h264_parse_slice(struct vdec_ctx *c, u8 nal, const u8 *d, size_t n, struct h264_slice *sl);
++bool h264_same_picture(const struct h264_sps *sps, const struct h264_slice *a, const struct h264_slice *b);
++void h264_dpb_clear(struct vdec_ctx *c);
++void h264_dpb_flush(struct vdec_ctx *c);
++int h264_start_picture(struct vdec_ctx *c, struct vdec_frame *cur, struct vdec_job *job);
++void h264_end_picture(struct vdec_ctx *c, struct vdec_job *job, u64 ts, bool error);
++
++/* vdec-drv.c */
++struct vdec_frame *vdec_free_frame(struct vdec_ctx *c);
++void vdec_show(struct vdec_ctx *c, struct vdec_frame *f, u64 ts, bool error);
++
++/* vdec-hw.c */
++int vdec_hw_decode(struct vdec_dev *vd, struct vdec_ctx *c, struct vdec_job *j);
++irqreturn_t vdec_hw_irq(int irq, void *data);
++int vdec_hw_power(struct vdec_dev *vd, bool on);
++
++#endif
+diff --git a/drivers/pmdomain/mediatek/mt6739-pm-domains.h b/drivers/pmdomain/mediatek/mt6739-pm-domains.h
+index f978bd3..ff9c48b 100644
+--- a/drivers/pmdomain/mediatek/mt6739-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6739-pm-domains.h
+@@ -6,6 +6,7 @@
+ #include "mtk-pm-domains.h"
+ #include <dt-bindings/power/mediatek,mt6739-power-controller.h>
+ 
++#define MT6739_SPM_VEN_PWR_CON		0x0300
+ #define MT6739_SPM_CONN_PWR_CON		0x032c
+ #define MT6739_SPM_MFG_PWR_CON		0x0338
+ #define MT6739_SPM_MFG_CORE0_PWR_CON	0x033c
+@@ -59,6 +60,15 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6739[] = {
+ 		.sram_pdn_ack_bits = BIT(6),
+ 		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
+ 	},
++	[MT6739_POWER_DOMAIN_VEN] = {
++		.name = "ven",
++		.sta_mask = BIT(7),
++		.ctl_offs = MT6739_SPM_VEN_PWR_CON,
++		.pwr_sta_offs = MT6739_SPM_PWR_STATUS,
++		.pwr_sta2nd_offs = MT6739_SPM_PWR_STATUS_2ND,
++		.sram_pdn_bits = BIT(5),
++		.sram_pdn_ack_bits = BIT(6),
++	},
+ };
+ 
+ static const struct scpsys_soc_data mt6739_scpsys_data = {

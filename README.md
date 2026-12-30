@@ -18,7 +18,7 @@ There is no desktop.
 
 | Part | Status |
 |---|---|
-| Display (600×1024), backlight | ✅ the picture is set up by the bootloader, then `simpledrm` |
+| Display (600×1024), backlight | ✅ the picture is set up by the bootloader, then a small KMS driver with page flips |
 | Touch, volume and power keys | ✅ |
 | eMMC (HS200) | ✅ |
 | Wi-Fi | ✅ with the firmware from your own tablet |
@@ -30,7 +30,8 @@ There is no desktop.
 | Cameras | ✅ front and rear, 1600×1200, one at a time, [raw pictures](docs/HARDWARE.md#cameras) |
 | Bluetooth | ✅ scan, pairing and data transfer tested with a PC. Keyboards, mice and remotes: enabled, not tested. Audio: not set up |
 | Power off | ✅ |
-| GPU, video decoder | ❌ software rendering only |
+| GPU | ⚠️ OpenGL ES 2.0 with a [patched Mesa](docs/GPU.md) that you build yourself; slow but correct in the tests |
+| H.264 decoder | ✅ [V4L2, up to 1080p](docs/HARDWARE.md#h264-decoder), also interlaced; about 48 pictures per second at 1080p |
 | CPU frequency | ✅ 299 to 1274 MHz, stock voltages, `schedutil` |
 | CPU temperature | ✅ slows down at 80 °C, turns off at 110 °C (neither reached in the tests) |
 | Suspend | ❌ disabled |
@@ -44,7 +45,7 @@ About 700 MB of RAM are available: the bootloader reserves about 270 MB for the 
 Some files belong to Lenovo and MediaTek, or are unique to each tablet, so they are not distributed.
 The scripts take them from **your own backup**:
 
-- Wi-Fi/Bluetooth firmware;
+- Wi-Fi/Bluetooth and GPU firmware;
 - Wi-Fi calibration and MAC addresses;
 - the stock DTBO, which the bootloader needs.
 
@@ -57,17 +58,19 @@ your `boot.img`, `recovery.img` or `rootfs.tar.gz`**.
 |---|---|
 | `patches/` | kernel patches, on top of [itsvic-dev/linux-mt6739](https://github.com/itsvic-dev/linux-mt6739) (commit in `scripts/common.sh`) |
 | `config/tb7305x.config` | kernel options |
+| `mesa/` | changes to Mesa for the GPU, on top of a commit written in [docs/GPU.md](docs/GPU.md) |
 | `initramfs/init` | finds Alpine, or starts rescue mode |
 | `rootfs/` | files added to Alpine |
 | `src/reboot-to.c` | reboot into fastboot or recovery |
 | `scripts/` | download, backup, build and install |
 | `keys/alpine/` | Alpine's public package signing keys |
-| `docs/` | [installation](docs/INSTALL.md) and [hardware notes](docs/HARDWARE.md) |
+| `docs/` | [installation](docs/INSTALL.md), [hardware notes](docs/HARDWARE.md) and [GPU](docs/GPU.md) |
 
 ## Credits
 
 - [itsvic-dev/linux-mt6739](https://github.com/itsvic-dev/linux-mt6739) and
   [nixos-agm-m7](https://github.com/itsvic-dev/nixos-agm-m7): the MT6739 kernel port and `mkboot.py`
+- [itsvic-dev/mesa](https://github.com/itsvic-dev/mesa): Mesa for this GPU, the base of `mesa/`
 - [eabeukes/rufus-cuff](https://github.com/eabeukes/rufus-cuff): CONSYS and Bluetooth work, scanout registers
 - [bkerler/mtkclient](https://github.com/bkerler/mtkclient): backup and recovery
 - [mlm-games/android_kernel_lenovo_mt8765_P](https://github.com/mlm-games/android_kernel_lenovo_mt8765_P):

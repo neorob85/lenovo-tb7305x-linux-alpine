@@ -117,7 +117,7 @@ scripts/extract-firmware.sh
 scripts/build-kernel.sh
 ```
 
-The first command takes the Wi-Fi firmware, your calibration and the stock recovery from the backup.
+The first command takes the Wi-Fi and GPU firmware, your calibration and the stock recovery from the backup.
 The second takes 10 to 30 minutes and creates `out/boot.img` and `out/recovery.img`. One warning about
 `chosen_node_is_root` is expected.
 
@@ -254,7 +254,7 @@ Alpine stays as it is.
 | `boot-from-ram.sh` stops while copying | run it again; if it still fails, restart the tablet into recovery first |
 | Black screen, nothing on USB | hold power for 15 seconds. Then write back `boot` or `recovery` from the backup, with fastboot or `mtkclient` |
 | Fastboot does not start either | `mtkclient` (step 4) works even without a bootloader: `work/venv-mtk/bin/python mtk.py w boot boot.bin`, from `work/mtkclient` |
-| No Wi-Fi | `dmesg \| grep -iE 'wlan\|consys'`; check that `private/firmware` has five files, then build again |
+| No Wi-Fi | `dmesg \| grep -iE 'wlan\|consys'`; check that `private/firmware` has five files and the folder `powervr`, then build again |
 | SSH refuses the key | use the key you put in `private/authorized_keys`: `SSH_ID=~/.ssh/key scripts/ssh.sh` |
 
 ## Going back to Android
