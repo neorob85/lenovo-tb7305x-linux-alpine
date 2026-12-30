@@ -63,6 +63,7 @@ your `boot.img`, `recovery.img` or `rootfs.tar.gz`**.
 | `rootfs/` | files added to Alpine |
 | `src/reboot-to.c` | reboot into fastboot or recovery |
 | `scripts/` | download, backup, build and install |
+| `tests/` | [tests](tests/README.md) for the GPU and the H.264 decoder |
 | `keys/alpine/` | Alpine's public package signing keys |
 | `docs/` | [installation](docs/INSTALL.md), [hardware notes](docs/HARDWARE.md) and [GPU](docs/GPU.md) |
 
